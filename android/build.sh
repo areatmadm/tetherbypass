@@ -8,7 +8,7 @@
 #   ANDROID_PLATFORM                  e.g. android-36         (default: newest installed)
 #   TARGET_SDK                        targetSdkVersion        (default: API level of ANDROID_PLATFORM)
 #   MIN_SDK                           minSdkVersion           (default 26)
-#   VERSION_CODE / VERSION_NAME                               (default 1 / 1.0)
+#   VERSION_CODE / VERSION_NAME                               (default 2 / 1.1)
 #   JAVA_HOME                         JDK 11+ (17 or 21 recommended)
 #   TB_RELEASE_KEYSTORE               release PKCS12 path
 #   TB_RELEASE_PASSWORD_FILE           file containing the release keystore password
@@ -55,8 +55,8 @@ done
 
 MIN_SDK="${MIN_SDK:-26}"
 TARGET_SDK="${TARGET_SDK:-${ANDROID_PLATFORM#android-}}"
-VERSION_CODE="${VERSION_CODE:-1}"
-VERSION_NAME="${VERSION_NAME:-1.0}"
+VERSION_CODE="${VERSION_CODE:-2}"
+VERSION_NAME="${VERSION_NAME:-1.1}"
 
 # ---------------------------------------------------------------- locate a JDK
 if [ -z "${JAVA_HOME:-}" ] || [ ! -x "$JAVA_HOME/bin/javac" ]; then

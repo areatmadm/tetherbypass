@@ -1,0 +1,64 @@
+name: Build Windows release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release version for the ZIP filename
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  windows-x64:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    env:
+      CARGO_TERM_COLOR: always
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Test the Windows build
+        working-directory: desktop
+        run: cargo test --locked --target x86_64-pc-windows-msvc
+
+      - name: Build the Windows executable
+        working-directory: desktop
+        run: cargo build --locked --release --target x86_64-pc-windows-msvc
+
+      - name: Package the executable and Wintun
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          if ($env:RELEASE_VERSION -notmatch '^\d+\.\d+(\.\d+)?$') { throw 'Invalid release version' }
+          $version = $env:RELEASE_VERSION
+          $stage = New-Item -ItemType Directory -Path "release/TetherBypass-$version-Windows-x64" -Force
+          $download = Join-Path $env:RUNNER_TEMP wintun-0.14.1.zip
+          $wintun = Join-Path $env:RUNNER_TEMP tetherbypass-wintun
+          Invoke-WebRequest -Uri 'https://www.wintun.net/builds/wintun-0.14.1.zip' -OutFile $download
+          $hash = (Get-FileHash $download -Algorithm SHA256).Hash
+          if ($hash -ne '07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51') {
+            throw 'Wintun archive checksum mismatch'
+          }
+          Expand-Archive -LiteralPath $download -DestinationPath $wintun
+
+          Copy-Item desktop/target/x86_64-pc-windows-msvc/release/tb.exe -Destination $stage.FullName
+          Copy-Item desktop/WINDOWS-QUICKSTART.txt -Destination (Join-Path $stage.FullName README.txt)
+          Copy-Item (Join-Path $wintun 'wintun/bin/amd64/wintun.dll') -Destination $stage.FullName
+          Copy-Item (Join-Path $wintun 'wintun/LICENSE.txt') -Destination (Join-Path $stage.FullName LICENSE-Wintun.txt)
+
+          & (Join-Path $stage.FullName tb.exe) --help
+          if ($LASTEXITCODE -ne 0) { throw 'Windows executable smoke test failed' }
+          Compress-Archive -LiteralPath $stage.FullName -DestinationPath "release/TetherBypass-$version-Windows-x64.zip"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: TetherBypass-Windows-x64
+          path: release/TetherBypass-*-Windows-x64.zip
+          if-no-files-found: error
+          retention-days: 7

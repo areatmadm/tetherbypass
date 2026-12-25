@@ -40,8 +40,8 @@ Android 개발자 인증에는 배포 APK의 서명 인증서 SHA‑256 지문�
 
 1. 폰에서 모바일 핫스팟 또는 USB 테더링을 켭니다.
 2. 앱에서 **시작**. 알림 권한을 허용하면 실행 중 알림(통계, 중지 버튼)이 보입니다.
-3. "이 기기의 IPv4 주소"에서 강조된 테더링 인터페이스 주소(예: `swlan0 192.168.x.1`)와 포트(기본 1080)를
-   PC 클라이언트의 SOCKS5 서버로 지정합니다.
+3. 연결 화면에 표시된 주소와 포트(기본 1080)를 PC 클라이언트의 SOCKS5 서버로 지정합니다.
+   다른 휴대폰은 같은 주소와 포트를 [Wi-Fi 수동 HTTP 프록시](../README.md#다른-휴대폰-연결하기)에 입력합니다.
 4. 삼성 기기에서는 **배터리 최적화 예외 설정**을 해 두어야 화면이 꺼진 뒤에도 유지됩니다.
 
 **셀룰러 강제 사용**(기본 켬): 셀룰러 네트워크를 명시적으로 요청해서 DNS 조회와 모든 TCP/UDP 소켓을
@@ -65,6 +65,7 @@ Android 개발자 인증에는 배포 APK의 서명 인증서 SHA‑256 지문�
 
 ```sh
 tools/run-core.sh 12080                                   # 코어만 컴파일해서 실행
+python3 tools/http_proxy_test.py 12080                    # 모바일 HTTP 프록시와 SOCKS5 공존
 python3 tools/tcp_test.py       --proxy 127.0.0.1:12080   # CONNECT: 응답 코드, 주소 유형, half-close, 동시성
 python3 tools/udp_assoc_test.py --proxy 127.0.0.1:12080   # UDP ASSOCIATE: DNS, full-cone, 종료 처리
 curl --socks5-hostname 127.0.0.1:12080 https://example.com

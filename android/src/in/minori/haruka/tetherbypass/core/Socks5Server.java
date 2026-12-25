@@ -216,11 +216,15 @@ public final class Socks5Server {
             byte[] b = new byte[256];
 
             // Method negotiation. Nothing is read ahead: bytes after the request belong to the tunnel.
-            readFully(in, b, 2);
-            if (b[0] != 5) {
+            int version = in.read();
+            if (version != 5) {
+                if (version >= 'A' && version <= 'Z') {
+                    handleHttp(client, in, out, version);
+                }
                 return;
             }
-            int methods = b[1] & 0xff;
+            readFully(in, b, 1);
+            int methods = b[0] & 0xff;
             readFully(in, b, methods);
             boolean noAuthOffered = false;
             for (int i = 0; i < methods; i++) {
@@ -277,6 +281,69 @@ public final class Socks5Server {
         } finally {
             untrack(client);
         }
+    }
+
+    private void handleHttp(Socket client, InputStream input, OutputStream output, int first)
+            throws IOException {
+        HttpProxyRequest request;
+        try {
+            request = HttpProxyRequest.read(first, input);
+        } catch (IOException failure) {
+            String status = "501 Not Implemented".equals(failure.getMessage())
+                    ? "501 Not Implemented" : "400 Bad Request";
+            sendHttpStatus(output, status, false);
+            lingerClose(client, input);
+            return;
+        }
+        Socket remote;
+        try {
+            remote = connectOutbound(request.host, null, request.port);
+        } catch (IOException failure) {
+            sendHttpStatus(output, "502 Bad Gateway", false);
+            lingerClose(client, input);
+            return;
+        }
+        try {
+            track(remote);
+            remote.setTcpNoDelay(true);
+            remote.setKeepAlive(true);
+            stats.tcpTotal.incrementAndGet();
+            stats.tcpActive.incrementAndGet();
+            try {
+                if (request.originRequest == null) {
+                    sendHttpStatus(output, "200 Connection Established", true);
+                    client.setSoTimeout(0);
+                    new TcpSession(client, remote).run();
+                } else {
+                    remote.getOutputStream().write(request.originRequest);
+                    stats.bytesUp.add(request.originRequest.length);
+                    remote.setSoTimeout((int) HALF_CLOSED_IDLE_MS);
+                    copyHttpResponse(remote, output);
+                    lingerClose(client, input);
+                }
+            } finally {
+                stats.tcpActive.decrementAndGet();
+            }
+        } finally {
+            untrack(remote);
+        }
+    }
+
+    private void copyHttpResponse(Socket remote, OutputStream output) throws IOException {
+        InputStream input = remote.getInputStream();
+        byte[] buffer = new byte[TCP_BUFFER];
+        int count;
+        while ((count = input.read(buffer)) != -1) {
+            output.write(buffer, 0, count);
+            stats.bytesDown.add(count);
+        }
+    }
+
+    private static void sendHttpStatus(OutputStream output, String status, boolean tunnel) throws IOException {
+        String response = "HTTP/1.1 " + status + "\r\n"
+                + (tunnel ? "" : "Content-Length: 0\r\nConnection: close\r\n") + "\r\n";
+        output.write(response.getBytes(StandardCharsets.US_ASCII));
+        output.flush();
     }
 
     // ------------------------------------------------------------------ CONNECT

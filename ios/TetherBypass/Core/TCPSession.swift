@@ -29,6 +29,8 @@ final class TCPSession {
     private var phase: Phase = .greeting
     private var started = false
     private var inbox: [UInt8] = []
+    private var isHTTP = false
+    private var originRequest: Data?
     private var remote: NWConnection?
     private var target: SocksAddress?
     private var deadline: DispatchWorkItem?
@@ -99,7 +101,15 @@ final class TCPSession {
             if let data, !data.isEmpty {
                 self.inbox.append(contentsOf: data)
             }
-            if isComplete || error != nil || self.inbox.count > 2048 {
+            if error != nil {
+                self.close()
+                return
+            }
+            if self.phase == .greeting, let first = self.inbox.first, (65...90).contains(first) {
+                self.processHTTP(clientEnded: isComplete)
+                return
+            }
+            if isComplete || self.inbox.count > 2048 {
                 self.close()
                 return
             }
@@ -151,6 +161,50 @@ final class TCPSession {
         }
     }
 
+    private func processHTTP(clientEnded: Bool) {
+        guard HTTPProxyRequest.isLocalClient(client.endpoint) else {
+            close()
+            return
+        }
+        let data = Data(inbox)
+        guard let end = data.range(of: HTTPProxyRequest.headerEnd)?.upperBound else {
+            if data.count >= HTTPProxyRequest.maxHeaderSize {
+                failHTTP("431 Request Header Fields Too Large")
+            } else if clientEnded {
+                close()
+            } else {
+                readHandshake()
+            }
+            return
+        }
+        guard end <= HTTPProxyRequest.maxHeaderSize else {
+            failHTTP("431 Request Header Fields Too Large")
+            return
+        }
+        do {
+            let request = try HTTPProxyRequest.parse(data.prefix(end))
+            isHTTP = true
+            originRequest = request.originRequest
+            inbox.removeFirst(end)
+            if originRequest != nil {
+                // Never forward pipelined request data to the first request's origin.
+                inbox.removeAll()
+            }
+            startConnect(request.destination)
+        } catch let error as HTTPProxyRequest.ParseError {
+            failHTTP(error.status)
+        } catch {
+            close()
+        }
+    }
+
+    private func failHTTP(_ status: String) {
+        phase = .failing
+        let response = Data("HTTP/1.1 \(status)\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".utf8)
+        client.send(content: response, completion: .contentProcessed { [weak self] _ in self?.close() })
+        armDeadline(3) { $0.close() }
+    }
+
     private func sendReply(_ reply: SocksReply, bound: SocksAddress = .unspecified,
                            completion: @escaping (NWError?) -> Void) {
         let bytes: [UInt8] = [0x05, reply.rawValue, 0x00] + bound.encoded
@@ -172,6 +226,10 @@ final class TCPSession {
         }
         let name = target.map { "\($0)" } ?? "-"
         server?.log.add("실패 \(name): \(reason) (REP \(reply.rawValue))")
+        if isHTTP {
+            failHTTP("502 Bad Gateway")
+            return
+        }
         sendReply(reply) { [weak self] _ in self?.close() }
         // In case the client never drains the reply.
         armDeadline(3) { $0.close() }
@@ -296,10 +354,27 @@ final class TCPSession {
         graceTimer = nil
         phase = .relaying
         touch()
-        // BND is reported as 0.0.0.0:0: clients don't need it for CONNECT, and a fixed 10-byte
-        // reply is what simple clients expect (the outbound may be IPv6 on NAT64 networks).
-        sendReply(.succeeded) { [weak self] error in
+        if let originRequest {
+            upDone = true
+            remote.send(content: originRequest, completion: .contentProcessed { [weak self] error in
+                guard let self, self.phase == .relaying else { return }
+                if error != nil { self.close(); return }
+                self.server?.stats.update { $0.bytesUp += UInt64(originRequest.count) }
+                self.pump(.down)
+                self.armHalfCloseWatchdog()
+            })
+            return
+        }
+
+        let completed: (NWError?) -> Void = { [weak self] error in
             if error != nil { self?.close() }
+        }
+        if isHTTP {
+            let response = Data("HTTP/1.1 200 Connection Established\r\n\r\n".utf8)
+            client.send(content: response, completion: .contentProcessed(completed))
+        } else {
+            // Retain the existing fixed-size SOCKS success response.
+            sendReply(.succeeded, completion: completed)
         }
         if inbox.isEmpty {
             pump(.up)
