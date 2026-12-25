@@ -14,6 +14,7 @@ use crate::sys::{self, Journal, NetInfo, Platform, Runner, UpCtx};
 
 #[derive(Debug, Clone)]
 pub struct UpOpts {
+    pub wait_wifi: bool,
     pub phone: Option<Ipv4Addr>,
     pub port: u16,
     pub dns: Vec<IpAddr>,
@@ -102,6 +103,51 @@ fn bind_for(net: &NetInfo, phone: Ipv4Addr) -> BindTo {
     }
 }
 
+// Check only the original phone link. A VPN may change the default route,
+// and a cellular outage should not count as a disconnected hotspot.
+async fn wait_for_disconnect(proxy: SocketAddr, bind: &BindTo) {
+    let mut failures = 0;
+    loop {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let check = async {
+            let mut stream = netbind::tcp_connect(proxy, bind).await?;
+            crate::socks5::handshake(&mut stream).await
+        };
+        if matches!(tokio::time::timeout(Duration::from_secs(2), check).await, Ok(Ok(()))) {
+            failures = 0;
+        } else {
+            failures += 1;
+            if failures == 3 {
+                return;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn disconnect_requires_consecutive_failed_phone_checks() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = listener.local_addr().unwrap();
+    let monitor = tokio::spawn(async move {
+        wait_for_disconnect(proxy, &BindTo::none()).await;
+    });
+    // Two rejected checks followed by a successful greeting reset the count.
+    for reply in [[5, 255], [5, 255], [5, 0]] {
+        let (mut stream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+            .await.unwrap().unwrap();
+        let mut greeting = [0; 3];
+        stream.read_exact(&mut greeting).await.unwrap();
+        stream.write_all(&reply).await.unwrap();
+    }
+    drop(listener);
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert!(!monitor.is_finished());
+    // On Windows even a closed loopback port can consume the full TCP timeout.
+    tokio::time::timeout(Duration::from_secs(12), monitor).await.unwrap().unwrap();
+}
+
 fn describe(net: &NetInfo) -> String {
     format!(
         "게이트웨이 {} / 인터페이스 {}{} / 내 주소 {}/{}",
@@ -122,32 +168,33 @@ struct Teardown {
 }
 
 impl Teardown {
-    fn run(&mut self) {
+    fn run(&mut self) -> Result<()> {
         if !self.armed {
-            return;
+            return Ok(());
         }
         self.armed = false;
         let problems = sys::teardown(self.plat.as_ref(), &self.runner, &self.journal.state);
         if self.runner.dry_run {
             println!("  [dry-run] 상태 파일 삭제: {}", self.journal.path().display());
-            return;
+            return Ok(());
         }
         if problems == 0 {
-            if let Err(e) = State::remove(self.journal.path()) {
-                eprintln!("  경고: {e:#}");
-            }
+            State::remove(self.journal.path())?;
         } else {
-            eprintln!(
+            bail!(
                 "  경고: 복구 중 문제가 {problems}건 있었습니다. 상태 파일을 남겨 둡니다: {} (`tb down` 으로 재시도)",
                 self.journal.path().display()
             );
         }
+        Ok(())
     }
 }
 
 impl Drop for Teardown {
     fn drop(&mut self) {
-        self.run();
+        if let Err(e) = self.run() {
+            eprintln!("  경고: {e:#}");
+        }
     }
 }
 
@@ -210,7 +257,45 @@ impl Shutdown {
     }
 }
 
+#[cfg(windows)]
+async fn wait_wifi(o: &UpOpts) -> Result<Option<(NetInfo, bool)>> {
+    let mut saw_hotspot = false;
+    loop {
+        let candidates = tokio::task::spawn_blocking(sys::windows::wifi_candidates).await??;
+        if saw_hotspot && candidates.is_empty() {
+            println!("Wi-Fi 연결이 끊겨 대기를 종료합니다.");
+            return Ok(None);
+        }
+        for net in candidates {
+            saw_hotspot = true;
+            let proxy = SocketAddr::new(net.gateway.into(), o.port);
+            let mut opts = ProbeOpts::new(proxy, o.dns[0]);
+            opts.bind = bind_for(&net, net.gateway);
+            if let Ok(report) = probe::run(&opts).await {
+                return Ok(Some((net, report.ipv6.unwrap_or(true))));
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(750)).await;
+    }
+}
+
 pub async fn up(o: UpOpts) -> Result<()> {
+    up_with_stop(o, None).await
+}
+
+async fn wait_for_stop(shutdown: &mut Shutdown, stop: Option<&tokio::sync::Notify>) -> &'static str {
+    tokio::select! {
+        signal = shutdown.wait() => signal,
+        () = async {
+            match stop {
+                Some(stop) => stop.notified().await,
+                None => std::future::pending().await,
+            }
+        } => "GUI 종료 요청",
+    }
+}
+
+pub async fn up_with_stop(o: UpOpts, stop: Option<&tokio::sync::Notify>) -> Result<()> {
     let plat = sys::platform();
     let r = Runner::new(o.dry_run, o.verbose >= 1);
     if o.dns.is_empty() {
@@ -250,8 +335,40 @@ pub async fn up(o: UpOpts) -> Result<()> {
         ),
     }
 
-    println!("• 네트워크 감지");
-    let net = plat.detect(&r)?;
+    let mut shutdown = Shutdown::new()?;
+    let state = State {
+        pid: std::process::id(),
+        tun: DRY_RUN_TUN.to_string(),
+        iface: "Wi-Fi".into(),
+        phone: "waiting".into(),
+        started: now_secs(),
+        undo: Vec::new(),
+    };
+    let mut guard = Teardown {
+        plat,
+        runner: r,
+        journal: Journal::new(path, state, !o.dry_run),
+        armed: false,
+    };
+    let (net, checked) = if o.wait_wifi {
+        #[cfg(windows)]
+        {
+            guard.armed = true;
+            sys::windows::arm_wifi(&r, &mut guard.journal)?;
+            println!("Wi-Fi 외부 통신 차단 중. 폰 핫스팟에 연결하세요. 취소는 Ctrl-C.");
+            tokio::select! {
+                result = wait_wifi(&o) => {
+                    let Some((net, ipv6)) = result? else { return guard.run() };
+                    (net, Some(ipv6))
+                }
+                _ = wait_for_stop(&mut shutdown, stop) => return guard.run(),
+            }
+        }
+        #[cfg(not(windows))]
+        bail!("Wi-Fi 대기는 Windows 전용입니다.")
+    } else {
+        (guard.plat.detect(&r)?, None)
+    };
     let phone = o.phone.unwrap_or(net.gateway);
     let proxy = SocketAddr::new(phone.into(), o.port);
     println!("  {}", describe(&net));
@@ -263,23 +380,24 @@ pub async fn up(o: UpOpts) -> Result<()> {
         bail!("루프백 주소({phone})는 프록시로 쓸 수 없습니다: 프록시 자신의 트래픽이 터널로 되돌아옵니다.");
     }
 
-    println!("• 폰 프록시 점검 (아직 아무것도 바꾸지 않음)");
     let bind = bind_for(&net, phone);
-    let mut popts = ProbeOpts::new(proxy, o.dns[0]);
-    popts.bind = bind.clone();
-    let ipv6_ok = match probe::run(&popts).await {
-        Ok(rep) => rep.ipv6.unwrap_or(true),
-        Err(e) if o.dry_run => {
-            println!("  경고: 프록시 점검 실패 (dry-run 이라 계속 진행합니다)");
-            for line in format!("{e:#}").lines() {
-                println!("    {line}");
+    let ipv6_ok = if let Some(ipv6) = checked {
+        ipv6
+    } else {
+        let mut popts = ProbeOpts::new(proxy, o.dns[0]);
+        popts.bind = bind.clone();
+        match probe::run(&popts).await {
+            Ok(rep) => rep.ipv6.unwrap_or(true),
+            Err(e) if o.dry_run => {
+                println!("  경고: 프록시 점검 실패 (dry-run 이라 계속 진행합니다)");
+                for line in format!("{e:#}").lines() {
+                    println!("    {line}");
+                }
+                true
             }
-            true
+            Err(e) => return Err(e),
         }
-        Err(e) => return Err(e),
     };
-
-    let mut shutdown = Shutdown::new()?;
 
     let (device, tun_name) = if o.dry_run {
         println!("• TUN 장치 생성");
@@ -291,20 +409,10 @@ pub async fn up(o: UpOpts) -> Result<()> {
         (Some(dev), name)
     };
 
-    let state = State {
-        pid: std::process::id(),
-        tun: tun_name.clone(),
-        iface: net.iface.clone(),
-        phone: phone.to_string(),
-        started: now_secs(),
-        undo: Vec::new(),
-    };
-    let mut guard = Teardown {
-        plat,
-        runner: r,
-        journal: Journal::new(path.clone(), state, !o.dry_run),
-        armed: true,
-    };
+    guard.journal.state.tun = tun_name.clone();
+    guard.journal.state.iface = net.iface.clone();
+    guard.journal.state.phone = phone.to_string();
+    guard.armed = true;
     guard.journal.save()?;
 
     let ctx = UpCtx {
@@ -323,14 +431,15 @@ pub async fn up(o: UpOpts) -> Result<()> {
     }
     if let Err(e) = guard.plat.configure(&r, &ctx, &mut guard.journal) {
         eprintln!("설정 중 오류가 발생해 변경 사항을 되돌립니다.");
-        guard.run();
+        if let Err(restore) = guard.run() {
+            return Err(e.context(format!("네트워크 복구 실패: {restore:#}")));
+        }
         return Err(e);
     }
 
     let Some(device) = device else {
         println!("\n== 종료(Ctrl-C) 또는 `tb down` 때 실행될 복구 명령 ==");
-        guard.run();
-        return Ok(());
+        return guard.run();
     };
 
     if let Some(n) = netbind::raise_fd_limit() {
@@ -339,7 +448,7 @@ pub async fn up(o: UpOpts) -> Result<()> {
     let mut ecfg = EngineConfig::new(proxy);
     ecfg.mtu = o.mtu;
     ecfg.udp_timeout = Duration::from_secs(o.udp_timeout.max(5));
-    ecfg.bind = bind;
+    ecfg.bind = bind.clone();
     ecfg.ipv6 = ipv6_ok;
     let stats = Arc::new(Stats::default());
 
@@ -371,7 +480,11 @@ pub async fn up(o: UpOpts) -> Result<()> {
     };
     let result = tokio::select! {
         res = engine::run(device, ecfg, stats.clone()) => res,
-        sig = shutdown.wait() => {
+        () = wait_for_disconnect(proxy, &bind) => {
+            println!("\n폰 프록시 {proxy} 연결 확인에 3회 연속 실패해 터널을 종료합니다.");
+            Ok(())
+        }
+        sig = wait_for_stop(&mut shutdown, stop) => {
             println!("\n{sig} 수신 → 종료합니다.");
             Ok(())
         }
@@ -383,7 +496,7 @@ pub async fn up(o: UpOpts) -> Result<()> {
     // The engine future (and with it the TUN device) is gone at this point;
     // the kill switch is still in place until the next line removes it.
     println!("• 설정 복구");
-    guard.run();
+    guard.run()?;
     println!("  통계: {}", stats.summary());
     result.context("터널 엔진이 중단되었습니다")
 }
@@ -472,6 +585,9 @@ pub fn status(verbose: u8) -> Result<()> {
     };
     match &state {
         None => println!("터널          : 꺼짐 (상태 파일 없음: {})", path.display()),
+        Some(st) if st.phone == "waiting" && plat.pid_alive(st.pid) => {
+            println!("터널          : Wi-Fi 핫스팟 대기 중 (pid {})", st.pid);
+        }
         Some(st) if plat.pid_alive(st.pid) => println!(
             "터널          : 실행 중 (pid {}, {}초 전 시작, TUN {}, 폰 {}, 변경 {}건 기록)",
             st.pid,

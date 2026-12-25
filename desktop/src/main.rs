@@ -7,6 +7,9 @@ use clap::{Parser, Subcommand};
 
 use tb::tunnel::{self, UpOpts};
 
+#[cfg(windows)]
+mod gui;
+
 #[derive(Parser)]
 #[command(
     name = "tb",
@@ -23,6 +26,18 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Wi-Fi 외부 통신을 먼저 차단하고 폰 핫스팟 연결 시 자동 시작
+    #[cfg(windows)]
+    Wait {
+        #[arg(long, hide = true)]
+        elevated: bool,
+    },
+    #[cfg(windows)]
+    #[command(hide = true)]
+    GuiStart,
+    #[cfg(windows)]
+    #[command(hide = true)]
+    GuiWorker,
     /// 터널을 올리고 Ctrl-C 까지 실행 (sudo / 관리자 권한 필요)
     Up {
         /// 폰(프록시) IPv4 주소. 생략하면 현재 기본 게이트웨이
@@ -98,7 +113,38 @@ fn runtime() -> anyhow::Result<tokio::runtime::Runtime> {
 }
 
 fn run(cli: Cli) -> anyhow::Result<()> {
-    match cli.command {
+    #[cfg(windows)]
+    let wait_wifi = matches!(cli.command, Command::Wait { .. } | Command::GuiWorker);
+    #[cfg(not(windows))]
+    let wait_wifi = false;
+
+    #[cfg(windows)]
+    if matches!(cli.command, Command::GuiStart) {
+        return gui::launch(true);
+    }
+    #[cfg(windows)]
+    let stop = matches!(cli.command, Command::GuiWorker).then(gui::stop_on_stdin_close).transpose()?;
+    #[cfg(not(windows))]
+    let stop = None;
+
+    #[cfg(windows)]
+    if let Command::Wait { elevated: false } = cli.command {
+        use tb::sys::Platform;
+        if !tb::sys::windows::Windows.is_admin() {
+            let status = std::process::Command::new("powershell")
+                .env("TB_EXE", std::env::current_exe()?)
+                .args(["-NoProfile", "-Command",
+                    "Start-Process -FilePath $env:TB_EXE -ArgumentList 'wait','--elevated' -Verb RunAs -ErrorAction Stop"])
+                .status()?;
+            anyhow::ensure!(status.success(), "관리자 권한으로 시작하지 못했습니다.");
+            return Ok(());
+        }
+    }
+    // Reuse the CLI defaults for a bare launch.
+    let command = if wait_wifi { Cli::parse_from(["tb", "up"]).command } else { cli.command };
+    match command {
+        #[cfg(windows)]
+        Command::Wait { .. } | Command::GuiStart | Command::GuiWorker => unreachable!(),
         Command::Up {
             phone,
             port,
@@ -114,6 +160,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         } => {
             tb::logger::init(verbose);
             let opts = UpOpts {
+                wait_wifi,
                 phone,
                 port,
                 dns,
@@ -127,7 +174,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 verbose,
             };
             let rt = runtime()?;
-            let result = rt.block_on(tunnel::up(opts));
+            let result = rt.block_on(tunnel::up_with_stop(opts, stop.as_deref()));
             // Do not wait for lingering flow tasks.
             rt.shutdown_background();
             result
@@ -148,8 +195,15 @@ fn run(cli: Cli) -> anyhow::Result<()> {
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
-    match run(cli) {
+    #[cfg(windows)]
+    if std::env::args_os().len() == 1 {
+        return exit_result(gui::launch(false));
+    }
+    exit_result(run(Cli::parse()))
+}
+
+fn exit_result(result: anyhow::Result<()>) -> ExitCode {
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("오류: {e:#}");

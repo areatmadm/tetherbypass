@@ -19,8 +19,7 @@
 //!   addresses are the complement of the allowed ranges, limited to packets
 //!   whose local address is the physical adapter's address. Traffic routed
 //!   into the TUN carries the TUN's source address and is not affected.
-//!   IPv6 on the physical adapter is unbound for the duration, which is more
-//!   robust than chasing rotating temporary addresses with firewall rules.
+//!   An interface-scoped IPv6 rule can be removed even after USB unplug.
 
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
@@ -50,12 +49,58 @@ fn powershell(script: &str) -> Cmd {
 /// IPv4 default route that is not our own adapter.
 pub fn detect_script() -> String {
     format!(
-        "$r = Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | \
-         Where-Object {{ $_.NextHop -ne '0.0.0.0' -and $_.InterfaceAlias -ne '{TUN_NAME}' }} | \
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+         $connected = (Get-NetIPInterface -AddressFamily IPv4 -ConnectionState Connected).InterfaceIndex; \
+         $r = Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | \
+         Where-Object {{ $connected -contains $_.ifIndex -and $_.NextHop -ne '0.0.0.0' -and $_.InterfaceAlias -ne '{TUN_NAME}' }} | \
          Sort-Object -Property @{{Expression={{ $_.RouteMetric + $_.InterfaceMetric }}}} | Select-Object -First 1; \
          if ($r) {{ $a = Get-NetIPAddress -InterfaceIndex $r.ifIndex -AddressFamily IPv4 | Select-Object -First 1; \
          Write-Output ('{{0}}|{{1}}|{{2}}|{{3}}|{{4}}' -f $r.NextHop, $r.ifIndex, $r.InterfaceAlias, $a.IPAddress, $a.PrefixLength) }}"
     )
+}
+
+/// Restrict the pre-connection rules to wireless traffic. DHCP broadcasts
+/// and private hotspot gateways must remain reachable before we know the IP.
+pub fn arm_wifi(r: &Runner, journal: &mut Journal) -> Result<()> {
+    let blocked = fw_blocked_ranges(&[
+        (Ipv4Addr::new(10, 0, 0, 0), Ipv4Addr::new(10, 255, 255, 255)),
+        (Ipv4Addr::new(172, 16, 0, 0), Ipv4Addr::new(172, 31, 255, 255)),
+        (Ipv4Addr::new(192, 168, 0, 0), Ipv4Addr::new(192, 168, 255, 255)),
+    ]);
+    journal.push("fw-del", &[])?;
+    for filter in [
+        vec![format!("remoteip={blocked},::/1,8000::/1")],
+        vec!["protocol=udp".to_string(), "remoteport=53".to_string()],
+        vec!["protocol=tcp".to_string(), "remoteport=53".to_string()],
+    ] {
+        let name = format!("name={FW_RULE}");
+        let mut args = vec!["advfirewall", "firewall", "add", "rule", &name,
+                            "dir=out", "action=block", "interfacetype=wireless"];
+        args.extend(filter.iter().map(String::as_str));
+        r.mutate_ok(&Cmd::new("netsh", &args))?;
+    }
+    Ok(())
+}
+
+pub fn wifi_candidates() -> Result<Vec<NetInfo>> {
+    // Use .NET's local adapter snapshot instead of the system default route.
+    let script = r#"
+        [Console]::OutputEncoding = [Text.Encoding]::UTF8
+        foreach ($nic in [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
+            if ($nic.NetworkInterfaceType -ne 'Wireless80211' -or $nic.OperationalStatus -ne 'Up') { continue }
+            $ip = $nic.GetIPProperties()
+            foreach ($gw in $ip.GatewayAddresses) {
+                if ($gw.Address.AddressFamily -ne 'InterNetwork') { continue }
+                foreach ($a in $ip.UnicastAddresses) {
+                    if ($a.Address.AddressFamily -ne 'InterNetwork') { continue }
+                    '{0}|{1}|{2}|{3}|{4}' -f $gw.Address,$ip.GetIPv4Properties().Index,$nic.Name,$a.Address,$a.PrefixLength
+                }
+            }
+        }"#;
+    let out = Runner::new(false, false).query_ok(&powershell(script))?;
+    Ok(out.lines().filter_map(parse_detect)
+        .filter(|n| n.gateway.is_private() && n.subnet().contains(n.gateway))
+        .collect())
 }
 
 /// Parse the single line printed by [`detect_script`].
@@ -263,29 +308,22 @@ impl Platform for Windows {
             if profile.stdout.to_ascii_uppercase().contains("OFF") {
                 eprintln!("  경고: Windows 방화벽이 꺼져 있어 킬 스위치 규칙이 적용되지 않습니다.");
             }
-            j.push("fw-del", &[])?;
+            if !j.state.undo.iter().any(|op| op.kind == "fw-del") {
+                j.push("fw-del", &[])?;
+            }
             for rule in fw_rules(&ctx.net, ctx.phone, &ctx.dns) {
                 r.mutate_ok(&rule)?;
             }
 
-            // Unbind IPv6 from the physical adapter while the tunnel is up.
-            let alias = ctx.net.iface.as_str();
-            if valid_alias(alias) {
-                let bound = r.query(&powershell(&format!(
-                    "(Get-NetAdapterBinding -InterfaceAlias '{alias}' -ComponentID ms_tcpip6).Enabled"
-                )))?;
-                if bound.stdout.trim().eq_ignore_ascii_case("true") {
-                    j.push("v6-enable", &[alias])?;
-                    let out = r.mutate(&powershell(&format!(
-                        "Disable-NetAdapterBinding -InterfaceAlias '{alias}' -ComponentID ms_tcpip6"
-                    )))?;
-                    if !out.ok {
-                        eprintln!("  경고: 물리 어댑터의 IPv6 를 끄지 못했습니다: {}", out.stderr.trim());
-                    }
-                }
-            } else {
-                eprintln!("  경고: 어댑터 이름({alias})에 특수 문자가 있어 IPv6 차단을 건너뜁니다.");
-            }
+            // A removed USB adapter cannot be re-bound during teardown.
+            // Use the same display name so fw-del also removes this rule.
+            r.mutate_ok(&powershell(&format!(
+                "$ErrorActionPreference = 'Stop'; \
+                 $nic = Get-NetAdapter -InterfaceIndex {}; \
+                 New-NetFirewallRule -DisplayName '{FW_RULE}' -Direction Outbound -Action Block \
+                 -InterfaceAlias $nic.Name -RemoteAddress '::/1','8000::/1' | Out-Null",
+                ctx.net.ifindex
+            )))?;
         } else {
             println!("• 킬 스위치 사용 안 함 (--no-killswitch)");
         }
