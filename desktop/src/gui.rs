@@ -1,8 +1,8 @@
 //! Windows launcher and lifetime control for the WinForms frontend.
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::windows::process::CommandExt;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -10,13 +10,16 @@ use tokio::sync::Notify;
 
 pub fn launch(start: bool) -> Result<()> {
     const CREATE_NO_WINDOW: u32 = 0x08000000;
-    Command::new("powershell.exe")
+    let mut gui = Command::new("powershell.exe")
         .args(["-NoProfile", "-STA", "-Command", "& ([scriptblock]::Create($env:TB_GUI_SCRIPT))"])
         .env("TB_GUI_SCRIPT", include_str!("gui.ps1"))
         .env("TB_GUI_EXE", std::env::current_exe()?)
         .env("TB_GUI_START", if start { "1" } else { "0" })
+        .stdin(Stdio::piped())
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()?;
+    let mut icon_input = gui.stdin.take().expect("piped GUI stdin");
+    icon_input.write_all(include_bytes!("../assets/TetherBypass.ico"))?;
     Ok(())
 }
 

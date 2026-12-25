@@ -1,4 +1,4 @@
-package local.tetherbypass;
+package in.minori.haruka.tetherbypass;
 
 import android.Manifest;
 import android.app.Activity;
@@ -37,8 +37,8 @@ import android.widget.Toast;
 
 import java.util.List;
 
-import local.tetherbypass.core.Socks5Server;
-import local.tetherbypass.core.Stats;
+import in.minori.haruka.tetherbypass.core.Socks5Server;
+import in.minori.haruka.tetherbypass.core.Stats;
 
 /** Single screen: start/stop, settings, where to point the PC, live counters and a short log. */
 public final class MainActivity extends Activity {

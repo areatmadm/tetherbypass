@@ -1,4 +1,4 @@
-package local.tetherbypass.core;
+package in.minori.haruka.tetherbypass.core;
 
 import java.text.SimpleDateFormat;
 import java.util.Date;
@@ -6,7 +6,7 @@ import java.util.Locale;
 
 /**
  * Runs the proxy core on a desktop JVM for testing:
- * {@code java -cp <classes> local.tetherbypass.core.Main [port]}.
+ * {@code java -cp <classes> in.minori.haruka.tetherbypass.core.Main [port]}.
  *
  * Optional system properties: {@code tetherbypass.udpIdleMs} (UDP association idle timeout),
  * {@code tetherbypass.allowPublicClients=true} (accept clients from non-private addresses).

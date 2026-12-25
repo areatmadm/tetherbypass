@@ -134,7 +134,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
     #[cfg(windows)]
     let stop = matches!(cli.command, Command::GuiWorker).then(gui::stop_on_stdin_close).transpose()?;
     #[cfg(not(windows))]
-    let stop = None;
+    let stop: Option<std::sync::Arc<tokio::sync::Notify>> = None;
 
     #[cfg(windows)]
     if let Command::Wait { elevated: false } = cli.command {
@@ -171,7 +171,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             tb::logger::init(verbose);
             let opts = UpOpts {
                 wait_wifi,
-                 wait,
+                wait,
                 phone,
                 port,
                 dns,

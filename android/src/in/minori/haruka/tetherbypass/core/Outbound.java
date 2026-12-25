@@ -1,4 +1,4 @@
-package local.tetherbypass.core;
+package in.minori.haruka.tetherbypass.core;
 
 import java.io.IOException;
 import java.net.DatagramSocket;

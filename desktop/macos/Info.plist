@@ -7,7 +7,9 @@
     <key>CFBundleExecutable</key>
     <string>TetherBypass</string>
     <key>CFBundleIdentifier</key>
-    <string>local.tetherbypass.macos</string>
+    <string>in.minori.haruka.tetherbypass</string>
+    <key>CFBundleIconFile</key>
+    <string>TetherBypass.icns</string>
     <key>CFBundleName</key>
     <string>TetherBypass</string>
     <key>CFBundlePackageType</key>

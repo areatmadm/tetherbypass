@@ -6,7 +6,7 @@ SOCKS5 프록시 앱입니다. PC 쪽 TUN 클라이언트가 모든 트래픽을
 
 - SOCKS5, 인증 없음, `CONNECT` + `UDP ASSOCIATE` (IPv4 / 도메인 / IPv6)
 - 순수 Java, 외부 라이브러리·AndroidX·Gradle 없음. minSdk 26, targetSdk = 설치된 최신 플랫폼
-- 패키지 `local.tetherbypass`
+- 패키지 `in.minori.haruka.tetherbypass`
 
 ## 빌드
 
@@ -20,6 +20,12 @@ SDK 위치·버전은 자동으로 찾고, `ANDROID_SDK_ROOT`, `BUILD_TOOLS_VERS
 `TARGET_SDK`, `MIN_SDK`, `JAVA_HOME` 환경 변수로 바꿀 수 있습니다. 서명 키는 첫 빌드 때
 `.keystore/`에 만들어지고 계속 재사용됩니다(지우면 `adb install -r`이 서명 불일치로 실패하므로
 기존 앱을 먼저 삭제해야 합니다).
+
+### 장기 배포용 APK
+
+`./build.sh --release`는 `out/tetherbypass-release.apk`를 만듭니다. 기본 키스토어는 `.keystore/release.p12`, 비밀번호 파일은 `~/.config/tetherbypass/android-release.pass`입니다. 다른 위치는 `TB_RELEASE_KEYSTORE`와 `TB_RELEASE_PASSWORD_FILE`로 지정할 수 있습니다. 키 별칭은 `tetherbypass-release`입니다.
+
+Android 개발자 인증에는 배포 APK의 서명 인증서 SHA‑256 지문을 등록합니다. 키스토어와 비밀번호는 비공개로 별도 백업하고 이후 배포에도 같은 키를 사용합니다. 같은 패키지의 디버그 APK가 설치돼 있으면 릴리스 APK로 설치를 전환할 때 기존 디버그 앱을 먼저 제거해야 합니다.
 
 ## 설치
 
@@ -49,8 +55,8 @@ SDK 위치·버전은 자동으로 찾고, `ANDROID_SDK_ROOT`, `BUILD_TOOLS_VERS
 
 | 경로 | 내용 |
 | --- | --- |
-| `src/local/tetherbypass/core/` | 플랫폼 독립 코어(`android.*` import 없음): `Socks5Server`, `Outbound`, `DirectOutbound`, `Stats`, `Main` |
-| `src/local/tetherbypass/` | `ProxyService`(포그라운드 서비스), `CellularOutbound`, `MainActivity`, `NetInfo`, `LogBuffer`, `Fmt` |
+| `src/in/minori/haruka/tetherbypass/core/` | 플랫폼 독립 코어(`android.*` import 없음): `Socks5Server`, `Outbound`, `DirectOutbound`, `Stats`, `Main` |
+| `src/in/minori/haruka/tetherbypass/` | `ProxyService`(포그라운드 서비스), `CellularOutbound`, `MainActivity`, `NetInfo`, `LogBuffer`, `Fmt` |
 | `tools/` | 데스크톱 JVM 실행 스크립트와 Python 테스트 |
 
 ## 테스트

@@ -1,4 +1,4 @@
-package local.tetherbypass;
+package in.minori.haruka.tetherbypass;
 
 import android.app.Notification;
 import android.app.NotificationChannel;
@@ -16,15 +16,15 @@ import android.os.IBinder;
 import android.os.Looper;
 import android.os.PowerManager;
 
-import local.tetherbypass.core.DirectOutbound;
-import local.tetherbypass.core.Outbound;
-import local.tetherbypass.core.Socks5Server;
-import local.tetherbypass.core.Stats;
+import in.minori.haruka.tetherbypass.core.DirectOutbound;
+import in.minori.haruka.tetherbypass.core.Outbound;
+import in.minori.haruka.tetherbypass.core.Socks5Server;
+import in.minori.haruka.tetherbypass.core.Stats;
 
 /** Foreground service that owns the SOCKS5 server, the cellular network request and a wake lock. */
 public final class ProxyService extends Service {
-    static final String ACTION_START = "local.tetherbypass.action.START";
-    static final String ACTION_STOP = "local.tetherbypass.action.STOP";
+    static final String ACTION_START = "in.minori.haruka.tetherbypass.action.START";
+    static final String ACTION_STOP = "in.minori.haruka.tetherbypass.action.STOP";
 
     static final String PREFS = "settings";
     static final String KEY_PORT = "port";

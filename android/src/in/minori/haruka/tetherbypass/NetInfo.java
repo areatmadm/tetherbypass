@@ -1,4 +1,4 @@
-package local.tetherbypass;
+package in.minori.haruka.tetherbypass;
 
 import android.content.Context;
 import android.net.ConnectivityManager;

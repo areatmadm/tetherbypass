@@ -6,6 +6,10 @@ Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 [Windows.Forms.Application]::EnableVisualStyles()
 
 $form = [Windows.Forms.Form]::new()
+$iconData = [IO.MemoryStream]::new()
+[Console]::OpenStandardInput().CopyTo($iconData)
+$iconData.Position = 0
+$form.Icon = [Drawing.Icon]::new($iconData)
 $form.Text = 'TetherBypass'
 $form.StartPosition = 'CenterScreen'
 $form.ClientSize = [Drawing.Size]::new(640, 390)

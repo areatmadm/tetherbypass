@@ -10,10 +10,26 @@
 #   MIN_SDK                           minSdkVersion           (default 26)
 #   VERSION_CODE / VERSION_NAME                               (default 1 / 1.0)
 #   JAVA_HOME                         JDK 11+ (17 or 21 recommended)
+#   TB_RELEASE_KEYSTORE               release PKCS12 path
+#   TB_RELEASE_PASSWORD_FILE           file containing the release keystore password
 set -euo pipefail
 cd "$(dirname "$0")"
 
 die() { echo "build.sh: $*" >&2; exit 1; }
+
+case "$#:$*" in
+  0:) MODE=debug ;;
+  1:--release) MODE=release ;;
+  *) die "usage: build.sh [--release]" ;;
+esac
+if [ "$MODE" = release ]; then
+  KS="${TB_RELEASE_KEYSTORE:-.keystore/release.p12}"
+  KS_PASS="${TB_RELEASE_PASSWORD_FILE:-$HOME/.config/tetherbypass/android-release.pass}"
+  [ -f "$KS" ] || die "release keystore not found: $KS"
+  [ -s "$KS_PASS" ] || die "release password file missing or empty: $KS_PASS"
+  KS_ALIAS=tetherbypass-release
+  APK=out/tetherbypass-release.apk
+fi
 
 # ---------------------------------------------------------------- locate the SDK
 SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
@@ -110,26 +126,29 @@ echo "== sign"
 # A private debug key, created once and reused so that `adb install -r` keeps working.
 # Key and password stay in .keystore/ (ignored by git) and are never echoed. PKCS12 uses one
 # password for store and key, so apksigner only needs --ks-pass.
-KS_DIR=.keystore
-KS="$KS_DIR/debug.jks"
-KS_PASS="$KS_DIR/debug.pass"
-if [ ! -f "$KS" ] || [ ! -f "$KS_PASS" ]; then
-  (
-    umask 077
-    mkdir -p "$KS_DIR"
-    rm -f "$KS" "$KS_PASS"
-    LC_ALL=C tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 32 > "$KS_PASS" || true
-    [ -s "$KS_PASS" ] || die "could not generate a keystore password"
-    keytool -genkeypair -keystore "$KS" -storetype PKCS12 \
-      -storepass:file "$KS_PASS" -keypass:file "$KS_PASS" \
-      -alias debug -keyalg RSA -keysize 2048 -validity 10950 \
-      -dname "CN=tetherbypass debug, O=local" >/dev/null 2>&1
-  )
-  [ -f "$KS" ] || die "keytool failed to create $KS"
-  echo "created debug keystore $KS"
+if [ "$MODE" = debug ]; then
+  KS_DIR=.keystore
+  KS="$KS_DIR/debug.jks"
+  KS_PASS="$KS_DIR/debug.pass"
+  KS_ALIAS=debug
+  APK=out/tetherbypass.apk
+  if [ ! -f "$KS" ] || [ ! -f "$KS_PASS" ]; then
+    (
+      umask 077
+      mkdir -p "$KS_DIR"
+      rm -f "$KS" "$KS_PASS"
+      LC_ALL=C tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 32 > "$KS_PASS" || true
+      [ -s "$KS_PASS" ] || die "could not generate a keystore password"
+      keytool -genkeypair -keystore "$KS" -storetype PKCS12 \
+        -storepass:file "$KS_PASS" -keypass:file "$KS_PASS" \
+        -alias debug -keyalg RSA -keysize 2048 -validity 10950 \
+        -dname "CN=tetherbypass debug, O=local" >/dev/null 2>&1
+    )
+    [ -f "$KS" ] || die "keytool failed to create $KS"
+    echo "created debug keystore $KS"
+  fi
 fi
-APK=out/tetherbypass.apk
-"$BT/apksigner" sign --ks "$KS" --ks-key-alias debug \
+"$BT/apksigner" sign --ks "$KS" --ks-key-alias "$KS_ALIAS" \
   --ks-pass "file:$KS_PASS" \
   --out "$APK" "$BUILD/aligned.apk"
 rm -f "$APK.idsig"

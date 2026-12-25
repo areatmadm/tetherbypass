@@ -1,4 +1,4 @@
-package local.tetherbypass;
+package in.minori.haruka.tetherbypass;
 
 import android.content.Context;
 import android.net.ConnectivityManager;
@@ -13,7 +13,7 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 
-import local.tetherbypass.core.Outbound;
+import in.minori.haruka.tetherbypass.core.Outbound;
 
 /**
  * Pins DNS and every outbound socket to the cellular network.
