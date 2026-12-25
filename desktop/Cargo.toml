@@ -1,0 +1,32 @@
+[package]
+name = "tb"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+description = "Route all desktop traffic through a SOCKS5 proxy running on a tethered phone (TUN based)"
+publish = false
+
+[lib]
+name = "tb"
+path = "src/lib.rs"
+
+[[bin]]
+name = "tb"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0"
+clap = { version = "4.6", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
+log = { version = "0.4", features = ["std"] }
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "time", "io-util", "sync", "signal"] }
+# Engine: TUN device + userspace TCP/IP stack. Exact pins: the code is written
+# against these versions' APIs (the same pair tun2proxy 0.8.10 uses).
+tun = { version = "=0.8.17", features = ["async"] }
+ipstack = "=1.1.1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"

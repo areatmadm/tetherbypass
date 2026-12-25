@@ -1,0 +1,94 @@
+# tb (desktop)
+
+테더링한 폰에서 돌아가는 SOCKS5 프록시(무인증, TCP 1080, CONNECT + UDP ASSOCIATE)로
+PC 의 **모든** 트래픽을 보내는 TUN 터널입니다. TUN 이 시스템 기본 경로가 되므로,
+PC 에서 켠 다른 VPN 클라이언트의 암호화된 바깥 패킷도 프록시를 거칩니다.
+
+macOS 가 1순위, Windows 는 코드만 있고 실행 검증은 되지 않았습니다.
+
+## 빌드
+
+```sh
+cargo build --release        # target/release/tb
+cargo test                   # 단위 + 통합 테스트 (루프백만 사용, 권한 불필요)
+```
+
+엔진은 `tun` 0.8.17 + `ipstack` 1.1.1 (버전 고정) 위에 직접 만든 SOCKS5 클라이언트입니다.
+
+Windows: `wintun.dll` 을 <https://www.wintun.net> 에서 받아 `tb.exe` 와 같은 폴더에 두어야 합니다.
+
+## 사용
+
+```sh
+tb probe                     # 폰 프록시 점검만 (권한 불필요)
+sudo tb up                   # 터널 시작, Ctrl-C 로 종료하면 전부 원복
+tb up --dry-run              # 실행할 시스템 명령만 출력 (권한 불필요)
+sudo tb down                 # 비정상 종료(kill -9 등) 뒤 원복
+tb status
+```
+
+`tb up` 이 하는 일 (순서대로)
+
+1. 기본 경로의 게이트웨이/인터페이스 감지 → 게이트웨이 = 폰 (`--phone` 으로 변경)
+2. 프록시 점검: SOCKS5 인사, CONNECT 1.1.1.1:443, UDP ASSOCIATE 로 DNS 왕복
+3. TUN 생성, `0.0.0.0/1`·`128.0.0.0/1`·`::/1`·`8000::/1` 을 TUN 으로 (원래 default 는 그대로)
+4. 킬 스위치: 핫스팟 인터페이스에서 서브넷 밖으로 직접 나가는 패킷 차단
+   (macOS: pf 앵커 `com.apple/tb-killswitch`, Windows: 방화벽 규칙 `tb-killswitch`)
+5. 시스템 DNS 를 `--dns` (기본 1.1.1.1, 1.0.0.1) 로 변경
+6. 바꾼 내용을 상태 파일(`/var/run/tb.state`, Windows `%ProgramData%\tb\tb.state`)에 기록
+
+옵션
+
+| 옵션 | 설명 |
+|---|---|
+| `--phone <ip>` `--port <n>` | 프록시 주소 (기본: 게이트웨이, 1080) |
+| `--dns a,b` | 터널 동안 쓸 DNS |
+| `--no-killswitch` | 킬 스위치 끔 |
+| `--capture-scoped` | [실험, macOS] 물리 인터페이스에 묶인 트래픽을 차단 대신 pf `route-to` 로 TUN 에 넣음 |
+| `--takeover-default` | [실험, macOS] IPv4 default 경로 자체를 TUN 으로 교체 (IPv4 반쪽 경로는 만들지 않음) |
+| `--primary-service` | [실험, macOS] TUN 을 네트워크 서비스로 등록하고 핫스팟 서비스를 `PrimaryRank=Never` 로 (VPN 중첩용) |
+| `--mtu <n>` | TUN MTU (기본 1500) |
+| `--udp-timeout <초>` | UDP 흐름 유휴 종료 (기본 60) |
+| `-v` / `-vv` / `-vvv` | 명령 / 흐름 / 패킷 수준 로그 |
+
+## VPN 과 함께 쓰기 (macOS)
+
+VPN 바깥 패킷까지 폰 앱을 거치게 하려면 세 옵션을 같이 쓰고, `tb up` 을 **먼저** 켠 뒤 VPN 을 켭니다.
+
+```sh
+sudo tb up --takeover-default --capture-scoped --primary-service -v
+# 그다음 VPN 앱 연결
+```
+
+2026-12-25, iPhone 15 Pro 핫스팟 + WireGuard 앱(macOS)으로 확인한 결과:
+VPN 이 기본 네트워크(utun12)가 되고, 공인 IP 는 VPN 출구, 2분 동안 12/12 성공,
+VPN 경유 3 MB 다운로드 5.3 MB/s. 다른 VPN 앱(Tailscale·ProtonVPN 등)은 아직 확인하지 않았습니다.
+
+왜 세 개가 다 필요한가 (실측으로 찾은 원인):
+
+- 옵션 없이: TUN 의 반쪽 경로(`0/1`, `128/1`)가 VPN 의 default 보다 구체적이라 VPN 안쪽 트래픽이
+  VPN 을 건너뛰고, VPN 바깥 패킷은 en0 로 나가려다 킬 스위치에 막힙니다 (누출 없이 실패).
+- `--takeover-default`: 반쪽 경로 대신 default 를 TUN 으로 바꿔, VPN 이 붙으면 VPN 의 default 가 이깁니다.
+- `--capture-scoped`: en0 에 묶인 소켓의 패킷도 pf `route-to` 로 TUN 에 넣습니다. 일반 소켓은 이걸로
+  충분하지만, NetworkExtension VPN 은 **묶은 인터페이스로 들어온 응답만** 받아서 TUN 으로 돌아온
+  WireGuard 핸드셰이크 응답을 버립니다 (tcpdump 로 확인: 148 B 요청과 92 B 응답이 TUN 에 다 보이는데 5초마다 재시도).
+- `--primary-service`: TUN 을 서비스로 등록하고 핫스팟 서비스를 기본 후보에서 빼면, VPN 이 처음부터
+  바깥 소켓을 TUN 에 묶어 응답도 TUN 으로 받습니다. macOS 가 이 `PrimaryRank` 값을 실행 중에 지우는 일이
+  있어(원인 미상) `tb` 가 2초마다 확인해 다시 겁니다 (`-v` 로그에 `[정보] … 다시 설정합니다`).
+
+주의
+
+- `tb` 가 강제 종료(kill -9)되면 핫스팟 서비스가 `PrimaryRank=Never` 로 남아 인터넷이 안 될 수 있습니다.
+  `sudo tb down` 으로 지우거나 재부팅하면 풀립니다.
+- ZeroTier 처럼 가상 네트워크 서비스(`feth*`)를 만드는 앱이 켜져 있으면, VPN 이 TUN 대신 그쪽을
+  물리 인터페이스로 고를 수 있습니다 (한 번 관찰됨, 그때는 VPN 이 TUN 을 골랐음).
+- VPN 이 IPv4 전용이면 IPv6 는 VPN 을 거치지 않고 TUN → 폰 으로 바로 나갑니다 (폰 데이터인 건 같음).
+- 핫스팟 서브넷의 IPv6 주소(폰 자신)로 가는 연결도 TUN 으로 들어가 실패합니다 (예: 포트 62078). 알려진 문제.
+- WireGuard 는 `PersistentKeepalive = 25` 를 권장합니다 (UDP 흐름이 60초 유휴 시 닫힘).
+
+## 테스트용 SOCKS5 서버
+
+```sh
+cargo run --example socks5_server -- 127.0.0.1:13080 shared   # per-assoc | unspec | shared
+tb probe --phone 127.0.0.1 --port 13080
+```

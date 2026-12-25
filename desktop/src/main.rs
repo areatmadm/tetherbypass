@@ -1,0 +1,159 @@
+//! `tb` command line.
+
+use std::net::{IpAddr, Ipv4Addr};
+use std::process::ExitCode;
+
+use clap::{Parser, Subcommand};
+
+use tb::tunnel::{self, UpOpts};
+
+#[derive(Parser)]
+#[command(
+    name = "tb",
+    version,
+    about = "PC 의 모든 트래픽을 테더링한 폰의 SOCKS5 프록시로 보내는 TUN 터널",
+    long_about = "PC 의 모든 인터넷 트래픽(다른 VPN 클라이언트의 암호화된 바깥 패킷 포함)을 \
+                  테더링한 폰에서 실행 중인 SOCKS5 프록시로 보냅니다.\n\
+                  TUN 가상 인터페이스를 시스템 기본 경로로 만들기 때문에 관리자 권한이 필요합니다."
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// 터널을 올리고 Ctrl-C 까지 실행 (sudo / 관리자 권한 필요)
+    Up {
+        /// 폰(프록시) IPv4 주소. 생략하면 현재 기본 게이트웨이
+        #[arg(long, value_name = "IP")]
+        phone: Option<Ipv4Addr>,
+        /// 프록시 TCP 포트
+        #[arg(long, default_value_t = 1080)]
+        port: u16,
+        /// 터널 동안 쓸 시스템 DNS 서버 (쉼표로 구분)
+        #[arg(long, value_name = "IP[,IP]", value_delimiter = ',', default_value = "1.1.1.1,1.0.0.1")]
+        dns: Vec<IpAddr>,
+        /// 킬 스위치(핫스팟 인터페이스로 직접 나가는 트래픽 차단)를 쓰지 않음
+        #[arg(long)]
+        no_killswitch: bool,
+        /// [실험, macOS] 물리 인터페이스에 묶인 트래픽(일부 VPN 의 바깥 패킷)을 차단 대신 터널로 돌림
+        #[arg(long)]
+        capture_scoped: bool,
+        /// [실험, macOS] default 경로 자체를 터널로 교체 (wg-quick/OpenVPN 이 서버 경로를 터널 쪽에 고정하도록)
+        #[arg(long)]
+        takeover_default: bool,
+        /// [실험, macOS] 터널을 시스템 기본 네트워크 서비스로 등록 (나중에 켜는 VPN 앱이 바깥 소켓을 터널에 묶도록)
+        #[arg(long)]
+        primary_service: bool,
+        /// TUN MTU
+        #[arg(long, default_value_t = 1500)]
+        mtu: u16,
+        /// UDP 흐름(=UDP ASSOCIATE) 유휴 종료 시간(초)
+        #[arg(long, value_name = "SECS", default_value_t = 60)]
+        udp_timeout: u64,
+        /// 아무것도 바꾸지 않고 실행할 시스템 명령만 출력 (권한 불필요)
+        #[arg(long)]
+        dry_run: bool,
+        /// 자세한 출력 (-v 명령 표시, -vv 흐름별 로그, -vvv 패킷 수준)
+        #[arg(short, long, action = clap::ArgAction::Count)]
+        verbose: u8,
+    },
+    /// 비정상 종료 뒤 상태 파일을 보고 경로/DNS/방화벽을 복구
+    Down {
+        /// 실행할 명령만 출력
+        #[arg(long)]
+        dry_run: bool,
+        /// 상태 파일의 pid 가 살아 있어도 진행하고, 복구 실패가 있어도 상태 파일을 지움
+        #[arg(long)]
+        force: bool,
+        #[arg(short, long, action = clap::ArgAction::Count)]
+        verbose: u8,
+    },
+    /// 폰 프록시 점검만 수행 (권한 불필요, 아무것도 바꾸지 않음)
+    Probe {
+        /// 폰(프록시) IPv4 주소. 생략하면 현재 기본 게이트웨이
+        #[arg(long, value_name = "IP")]
+        phone: Option<Ipv4Addr>,
+        #[arg(long, default_value_t = 1080)]
+        port: u16,
+        /// UDP 점검에 쓸 DNS 서버
+        #[arg(long, value_name = "IP", default_value = "1.1.1.1")]
+        dns: IpAddr,
+        #[arg(short, long, action = clap::ArgAction::Count)]
+        verbose: u8,
+    },
+    /// 감지된 게이트웨이/인터페이스와 터널 상태 표시
+    Status {
+        #[arg(short, long, action = clap::ArgAction::Count)]
+        verbose: u8,
+    },
+}
+
+fn runtime() -> anyhow::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| anyhow::anyhow!("비동기 런타임을 시작할 수 없습니다: {e}"))
+}
+
+fn run(cli: Cli) -> anyhow::Result<()> {
+    match cli.command {
+        Command::Up {
+            phone,
+            port,
+            dns,
+            no_killswitch,
+            capture_scoped,
+            takeover_default,
+            primary_service,
+            mtu,
+            udp_timeout,
+            dry_run,
+            verbose,
+        } => {
+            tb::logger::init(verbose);
+            let opts = UpOpts {
+                phone,
+                port,
+                dns,
+                killswitch: !no_killswitch,
+                capture_scoped,
+                takeover_default,
+                primary_service,
+                mtu,
+                udp_timeout,
+                dry_run,
+                verbose,
+            };
+            let rt = runtime()?;
+            let result = rt.block_on(tunnel::up(opts));
+            // Do not wait for lingering flow tasks.
+            rt.shutdown_background();
+            result
+        }
+        Command::Down { dry_run, force, verbose } => {
+            tb::logger::init(verbose);
+            tunnel::down(dry_run, force, verbose)
+        }
+        Command::Probe { phone, port, dns, verbose } => {
+            tb::logger::init(verbose);
+            runtime()?.block_on(tunnel::probe_cmd(phone, port, dns, verbose))
+        }
+        Command::Status { verbose } => {
+            tb::logger::init(verbose);
+            tunnel::status(verbose)
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match run(cli) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("오류: {e:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
