@@ -23,8 +23,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// 터널을 올리고 Ctrl-C 까지 실행 (sudo / 관리자 권한 필요)
+    /// 터널을 올리고 연결 해제 또는 Ctrl-C 까지 실행 (sudo / 관리자 권한 필요)
     Up {
+        /// [macOS] 지정한 인터페이스에 방화벽을 먼저 적용하고 핫스팟 대기 (예: en0)
+        #[arg(long, value_name = "IFACE", conflicts_with = "no_killswitch")]
+        wait: Option<String>,
         /// 폰(프록시) IPv4 주소. 생략하면 현재 기본 게이트웨이
         #[arg(long, value_name = "IP")]
         phone: Option<Ipv4Addr>,
@@ -83,8 +86,14 @@ enum Command {
         #[arg(short, long, action = clap::ArgAction::Count)]
         verbose: u8,
     },
+    /// 실행 중인 터널에 정상 종료 신호 전송 (macOS)
+    #[cfg(target_os = "macos")]
+    Stop,
     /// 감지된 게이트웨이/인터페이스와 터널 상태 표시
     Status {
+        /// off, waiting, active, stale 중 하나를 출력
+        #[arg(long)]
+        brief: bool,
         #[arg(short, long, action = clap::ArgAction::Count)]
         verbose: u8,
     },
@@ -100,6 +109,7 @@ fn runtime() -> anyhow::Result<tokio::runtime::Runtime> {
 fn run(cli: Cli) -> anyhow::Result<()> {
     match cli.command {
         Command::Up {
+            wait,
             phone,
             port,
             dns,
@@ -114,6 +124,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         } => {
             tb::logger::init(verbose);
             let opts = UpOpts {
+                wait,
                 phone,
                 port,
                 dns,
@@ -140,7 +151,10 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             tb::logger::init(verbose);
             runtime()?.block_on(tunnel::probe_cmd(phone, port, dns, verbose))
         }
-        Command::Status { verbose } => {
+        #[cfg(target_os = "macos")]
+        Command::Stop => tunnel::stop(),
+        Command::Status { brief: true, .. } => tunnel::brief_status(),
+        Command::Status { verbose, .. } => {
             tb::logger::init(verbose);
             tunnel::status(verbose)
         }

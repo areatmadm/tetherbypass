@@ -14,6 +14,7 @@ use crate::sys::{self, Journal, NetInfo, Platform, Runner, UpCtx};
 
 #[derive(Debug, Clone)]
 pub struct UpOpts {
+    pub wait: Option<String>,
     pub phone: Option<Ipv4Addr>,
     pub port: u16,
     pub dns: Vec<IpAddr>,
@@ -228,6 +229,13 @@ pub async fn up(o: UpOpts) -> Result<()> {
     // Leftovers of a crashed run are reverted first, so detection below sees
     // the real network (and the previous DNS setting is the user's own).
     let path = state_path(plat.as_ref());
+    // Keep concurrent starters from sharing a firewall anchor while probing.
+    #[cfg(target_os = "macos")]
+    let _lock = if !o.dry_run {
+        Some(try_lock(&path)?.context("tb 잠금을 얻지 못했습니다. 실행 중인 tb를 확인하세요.")?)
+    } else {
+        None
+    };
     match State::load(&path) {
         Ok(None) => {}
         Ok(Some(old)) => {
@@ -239,7 +247,9 @@ pub async fn up(o: UpOpts) -> Result<()> {
                 );
             }
             println!("• 이전 실행이 남긴 설정 발견 (pid {}, 비정상 종료) → 먼저 복구", old.pid);
-            sys::teardown(plat.as_ref(), &r, &old);
+            if sys::teardown(plat.as_ref(), &r, &old) != 0 {
+                bail!("이전 설정 복구에 실패했습니다. tb down 으로 재시도하세요.");
+            }
             if !o.dry_run {
                 State::remove(&path)?;
             }
@@ -250,36 +260,77 @@ pub async fn up(o: UpOpts) -> Result<()> {
         ),
     }
 
-    println!("• 네트워크 감지");
-    let net = plat.detect(&r)?;
-    let phone = o.phone.unwrap_or(net.gateway);
-    let proxy = SocketAddr::new(phone.into(), o.port);
-    println!("  {}", describe(&net));
-    println!("  폰 프록시 {proxy} (SOCKS5)");
-
-    if phone.is_loopback() && !o.dry_run {
-        // A proxy on this machine would send its own upstream traffic back
-        // into the tunnel. (Allowed in dry runs so the test server can be used.)
-        bail!("루프백 주소({phone})는 프록시로 쓸 수 없습니다: 프록시 자신의 트래픽이 터널로 되돌아옵니다.");
+    let mut shutdown = Shutdown::new()?;
+    let state = State {
+        pid: std::process::id(),
+        tun: "waiting".into(),
+        iface: o.wait.clone().unwrap_or_default(),
+        phone: o.phone.unwrap_or(Ipv4Addr::UNSPECIFIED).to_string(),
+        started: now_secs(),
+        undo: Vec::new(),
+    };
+    let mut guard = Teardown {
+        plat,
+        runner: r,
+        journal: Journal::new(path.clone(), state, !o.dry_run),
+        armed: false,
+    };
+    if let Some(iface) = &o.wait {
+        if !o.killswitch || o.port == 0 {
+            bail!("대기 모드에는 킬 스위치와 유효한 포트가 필요합니다.");
+        }
+        guard.armed = true;
+        guard.plat.prepare_wait(&r, iface, o.port, &mut guard.journal)?;
+        println!("• {iface} 방화벽 적용 후 핫스팟 대기 (Ctrl-C 로 복구)");
+        if o.dry_run {
+            guard.run();
+            return Ok(());
+        }
     }
 
-    println!("• 폰 프록시 점검 (아직 아무것도 바꾸지 않음)");
-    let bind = bind_for(&net, phone);
-    let mut popts = ProbeOpts::new(proxy, o.dns[0]);
-    popts.bind = bind.clone();
-    let ipv6_ok = match probe::run(&popts).await {
-        Ok(rep) => rep.ipv6.unwrap_or(true),
-        Err(e) if o.dry_run => {
-            println!("  경고: 프록시 점검 실패 (dry-run 이라 계속 진행합니다)");
-            for line in format!("{e:#}").lines() {
-                println!("    {line}");
+    let ready = async {
+        loop {
+            let attempt = async {
+                let net = guard.plat.detect(&r)?;
+                let phone = o.phone.unwrap_or(net.gateway);
+                if let Some(iface) = &o.wait {
+                    if net.iface != *iface || !net.subnet().contains(phone) || net.prefix == 0 {
+                        bail!("지정한 핫스팟 연결 대기 중");
+                    }
+                }
+                if phone.is_loopback() && !o.dry_run {
+                    bail!("루프백 주소는 프록시로 쓸 수 없습니다.");
+                }
+                let proxy = SocketAddr::new(phone.into(), o.port);
+                println!("• {} / 프록시 {proxy}", describe(&net));
+                let mut opts = ProbeOpts::new(proxy, o.dns[0]);
+                opts.bind = bind_for(&net, phone);
+                let ipv6 = match probe::run(&opts).await {
+                    Ok(report) => report.ipv6.unwrap_or(true),
+                    Err(e) if o.dry_run => {
+                        println!("  경고: 프록시 점검 실패 (dry-run): {e:#}");
+                        true
+                    }
+                    Err(e) => return Err(e),
+                };
+                if o.wait.is_some() && guard.plat.detect(&r)? != net {
+                    bail!("점검 중 네트워크가 바뀌었습니다.");
+                }
+                Ok((net, phone, proxy, opts.bind, ipv6))
+            }.await;
+            match attempt {
+                Err(e) if o.wait.is_some() => {
+                    log::debug!("핫스팟 대기: {e:#}");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                result => return result,
             }
-            true
         }
-        Err(e) => return Err(e),
     };
-
-    let mut shutdown = Shutdown::new()?;
+    let (net, phone, proxy, bind, ipv6_ok) = tokio::select! {
+        result = ready => result?,
+        _ = shutdown.wait() => return Ok(()),
+    };
 
     let (device, tun_name) = if o.dry_run {
         println!("• TUN 장치 생성");
@@ -291,20 +342,9 @@ pub async fn up(o: UpOpts) -> Result<()> {
         (Some(dev), name)
     };
 
-    let state = State {
-        pid: std::process::id(),
-        tun: tun_name.clone(),
-        iface: net.iface.clone(),
-        phone: phone.to_string(),
-        started: now_secs(),
-        undo: Vec::new(),
-    };
-    let mut guard = Teardown {
-        plat,
-        runner: r,
-        journal: Journal::new(path.clone(), state, !o.dry_run),
-        armed: true,
-    };
+    guard.journal.state.iface = net.iface.clone();
+    guard.journal.state.phone = phone.to_string();
+    guard.armed = true;
     guard.journal.save()?;
 
     let ctx = UpCtx {
@@ -327,6 +367,9 @@ pub async fn up(o: UpOpts) -> Result<()> {
         return Err(e);
     }
 
+    guard.journal.state.tun = tun_name;
+    guard.journal.save()?;
+
     let Some(device) = device else {
         println!("\n== 종료(Ctrl-C) 또는 `tb down` 때 실행될 복구 명령 ==");
         guard.run();
@@ -348,11 +391,14 @@ pub async fn up(o: UpOpts) -> Result<()> {
     // Platform::maintain). Runs blocking commands off the engine's task.
     let maint_ctx = ctx.clone();
     let maint_stop = Arc::new(tokio::sync::Notify::new());
+    let disconnected = Arc::new(tokio::sync::Notify::new());
     let maint = {
+        let lost = disconnected.clone();
         let stop = maint_stop.clone();
         tokio::spawn(async move {
             let mut iv = tokio::time::interval(Duration::from_secs(2));
             iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut misses = 0;
             loop {
                 tokio::select! {
                     _ = iv.tick() => {}
@@ -360,17 +406,37 @@ pub async fn up(o: UpOpts) -> Result<()> {
                 }
                 let c = maint_ctx.clone();
                 let res = tokio::task::spawn_blocking(move || {
-                    sys::platform().maintain(&Runner::new(false, false), &c)
+                    let platform = sys::platform();
+                    let runner = Runner::new(false, false);
+                    if !platform.connected(&runner, &c.net)? {
+                        return Ok(false);
+                    }
+                    platform.maintain(&runner, &c)?;
+                    Ok::<bool, anyhow::Error>(true)
                 })
                 .await;
-                if let Ok(Err(e)) = res {
-                    log::warn!("설정 유지 점검 실패: {e:#}");
+                match res {
+                    Ok(Ok(true)) => misses = 0,
+                    Ok(Ok(false)) => {
+                        misses += 1;
+                        if misses >= 2 {
+                            lost.notify_one();
+                            break;
+                        }
+                    }
+                    Ok(Err(e)) => log::warn!("설정 유지 점검 실패: {e:#}"),
+                    Err(e) => log::warn!("연결 감시 실패: {e}"),
+
                 }
             }
         })
     };
     let result = tokio::select! {
         res = engine::run(device, ecfg, stats.clone()) => res,
+        _ = disconnected.notified() => {
+            println!("• {} 연결 해제 감지 → 종료합니다.", net.iface);
+            Ok(())
+        }
         sig = shutdown.wait() => {
             println!("\n{sig} 수신 → 종료합니다.");
             Ok(())
@@ -453,6 +519,74 @@ pub fn down(dry_run: bool, force: bool, verbose: u8) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+fn try_lock(path: &std::path::Path) -> Result<Option<std::fs::File>> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let lock = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .custom_flags(libc::O_NOFOLLOW)
+        .mode(0o600)
+        .open(path.with_extension("lock"))?;
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        return Ok(Some(lock));
+    }
+    let error = std::io::Error::last_os_error();
+    if error.raw_os_error() == Some(libc::EWOULDBLOCK) {
+        return Ok(None);
+    }
+    Err(error.into())
+}
+
+#[cfg(target_os = "macos")]
+pub fn stop() -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    let platform = sys::platform();
+    if !platform.is_admin() {
+        bail!("tb stop에는 관리자 권한이 필요합니다.");
+    }
+    // Signalling is limited to the system instance, not a test state override.
+    let path = platform.state_path();
+    let meta = std::fs::symlink_metadata(&path)?;
+    if !meta.is_file() || meta.uid() != 0 || meta.mode() & 0o022 != 0 {
+        bail!("시스템 상태 파일의 소유권 또는 권한이 올바르지 않습니다.");
+    }
+    let state = State::load(&path)?.context("실행 중인 터널이 없습니다.")?;
+    if !platform.pid_alive(state.pid) || try_lock(&path)?.is_some() {
+        bail!("실행 중인 터널이 없습니다. 복구하려면 tb down을 사용하세요.");
+    }
+    let pid = i32::try_from(state.pid)?;
+    let mut executable = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    let count = unsafe {
+        libc::proc_pidpath(pid, executable.as_mut_ptr().cast(), executable.len() as u32)
+    };
+    let path_bytes = executable.split(|byte| *byte == 0).next().unwrap_or_default();
+    if count <= 0 || path_bytes.rsplit(|byte| *byte == b'/').next() != Some(b"tb") {
+        bail!("실행 중인 tb 프로세스를 확인할 수 없습니다.");
+    }
+    if unsafe { libc::kill(pid, libc::SIGTERM) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+
+pub fn brief_status() -> Result<()> {
+    let platform = sys::platform();
+    let state = State::load(&state_path(platform.as_ref()))?;
+    let status = match state {
+        None => "off",
+        Some(state) if !platform.pid_alive(state.pid) => "stale",
+        Some(state) if state.tun == "waiting" => "waiting",
+        Some(_) => "active",
+    };
+    println!("{status}");
+    Ok(())
+}
+
 pub fn status(verbose: u8) -> Result<()> {
     let plat = sys::platform();
     let r = Runner::new(false, verbose >= 1);
@@ -472,6 +606,9 @@ pub fn status(verbose: u8) -> Result<()> {
     };
     match &state {
         None => println!("터널          : 꺼짐 (상태 파일 없음: {})", path.display()),
+        Some(st) if st.tun == "waiting" && plat.pid_alive(st.pid) => {
+            println!("터널          : {} 핫스팟 대기 중 (pid {})", st.iface, st.pid);
+        }
         Some(st) if plat.pid_alive(st.pid) => println!(
             "터널          : 실행 중 (pid {}, {}초 전 시작, TUN {}, 폰 {}, 변경 {}건 기록)",
             st.pid,

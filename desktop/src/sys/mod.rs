@@ -300,11 +300,18 @@ pub trait Platform {
     fn state_path(&self) -> PathBuf;
     /// Find the default route's gateway/interface (read-only).
     fn detect(&self, r: &Runner) -> Result<NetInfo>;
+    fn connected(&self, r: &Runner, net: &NetInfo) -> Result<bool>;
+    fn prepare_wait(&self, _: &Runner, _: &str, _: u16, _: &mut Journal) -> Result<()> {
+        anyhow::bail!("--wait 는 macOS에서만 지원합니다.")
+    }
     /// Assign TUN addresses, routes, DNS and firewall rules.
     fn configure(&self, r: &Runner, ctx: &UpCtx, j: &mut Journal) -> Result<()>;
     /// Commands that revert one recorded operation. Arguments come from the
     /// state file and must be validated here.
     fn undo_cmds(&self, op: &UndoOp) -> Result<Vec<Cmd>>;
+    fn recovery_commands(&self, _r: &Runner, op: &UndoOp) -> Result<Vec<Cmd>> {
+        self.undo_cmds(op)
+    }
     /// Best-effort cleanup that needs no state (used by `tb down`).
     fn stateless_cleanup(&self) -> Vec<Cmd>;
     /// Is a process with this pid alive?
@@ -335,7 +342,7 @@ fn failure_is_harmless(kind: &str, cmd: &Cmd) -> bool {
 pub fn teardown(p: &dyn Platform, r: &Runner, state: &State) -> usize {
     let mut problems = 0;
     for op in state.undo.iter().rev() {
-        let cmds = match p.undo_cmds(op) {
+        let cmds = match p.recovery_commands(r, op) {
             Ok(c) => c,
             Err(e) => {
                 eprintln!("  경고: 상태 파일의 복구 항목을 건너뜁니다 ({op}): {e:#}");

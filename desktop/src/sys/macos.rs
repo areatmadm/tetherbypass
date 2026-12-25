@@ -84,6 +84,23 @@ fn sc_remove_script() -> String {
 
 pub struct MacOs;
 
+fn can_restore_gateway(link: &str, gateway: Ipv4Addr) -> bool {
+    !link.lines().any(|line| line.trim() == "status: inactive")
+        && parse_ifconfig_inet(link).is_some_and(|(addr, prefix)| {
+            prefix > 0 && Ipv4Net::new(addr, prefix).contains(gateway)
+        })
+}
+
+// Dynamic network references follow DHCP without reopening internet access.
+fn waiting_rules(iface: &str, port: u16) -> String {
+    format!("pass out quick on {iface} inet proto udp from any port 68 to any port 67
+pass out quick on {iface} inet proto tcp from any to ({iface}:network) port {port}
+block return out quick on {iface} inet proto udp from any to any port 53
+pass out quick on {iface} inet proto udp from any to ({iface}:network)
+block return out quick on {iface} all
+")
+}
+
 // ---------------------------------------------------------------------------
 // Parsers (pure)
 // ---------------------------------------------------------------------------
@@ -361,6 +378,10 @@ impl MacOs {
             capture_scoped: ctx.capture_scoped,
         });
 
+        self.install_pf(r, rules, j)
+    }
+
+    fn install_pf(&self, r: &Runner, rules: String, j: &mut Journal) -> Result<()> {
         // `pfctl -n` only parses; it works without root, so even a dry run
         // really validates the generated rules.
         let check = r.query(&Cmd::new(PFCTL, &["-n", "-f", "-"]).with_stdin(rules.clone()))?;
@@ -371,6 +392,11 @@ impl MacOs {
             println!("  [검사] pf 규칙 문법 확인 통과 (pfctl -n)");
         }
 
+        // Replace the waiting rules atomically, keeping the same pf reference.
+        if j.state.undo.iter().any(|op| op.kind == "pf-release") {
+            r.mutate_ok(&Cmd::new(PFCTL, &["-a", PF_ANCHOR, "-f", "-"]).with_stdin(rules))?;
+            return Ok(());
+        }
         j.push("pf-flush", &[PF_ANCHOR])?;
         r.mutate_ok(&Cmd::new(PFCTL, &["-a", PF_ANCHOR, "-f", "-"]).with_stdin(rules))?;
 
@@ -479,6 +505,23 @@ impl Platform for MacOs {
             prefix,
             service,
         })
+    }
+
+    fn connected(&self, r: &Runner, net: &NetInfo) -> Result<bool> {
+        let out = r.query(&Cmd::new(IFCONFIG, &[net.iface.as_str()]))?;
+        Ok(out.ok && crate::netbind::ifindex(&net.iface) == net.ifindex
+            && !out.stdout.lines().any(|line| line.trim() == "status: inactive")
+            && parse_ifconfig_inet(&out.stdout) == Some((net.addr, net.prefix)))
+    }
+
+    fn prepare_wait(&self, r: &Runner, iface: &str, port: u16, j: &mut Journal) -> Result<()> {
+        if !valid_ifname(iface) || !iface.starts_with("en") || crate::netbind::ifindex(iface) == 0 {
+            bail!("대기할 물리 인터페이스를 확인하세요 (예: en0).");
+        }
+        if !r.dry_run && !r.query_ok(&Cmd::new(PFCTL, &["-sr"]))?.contains(PF_ANCHOR_POINT) {
+            bail!("pf 기본 규칙에서 {PF_ANCHOR_POINT} 앵커를 찾지 못했습니다.");
+        }
+        self.install_pf(r, waiting_rules(iface, port), j)
     }
 
     fn configure(&self, r: &Runner, ctx: &UpCtx, j: &mut Journal) -> Result<()> {
@@ -681,6 +724,27 @@ impl Platform for MacOs {
         Ok(())
     }
 
+    fn recovery_commands(&self, r: &Runner, op: &UndoOp) -> Result<Vec<Cmd>> {
+        let cmds = self.undo_cmds(op)?;
+        if op.kind != "default-restore" || r.dry_run {
+            return Ok(cmds);
+        }
+        // A newly selected network or VPN owns its own default route.
+        let route = r.query(&Cmd::new(ROUTE, &["-n", "get", "default"]))?;
+        let (gateway, device) = parse_route_get(&route.stdout);
+        if device.is_some() && gateway.as_deref() != Some(&TUN_V4_PEER.to_string()) {
+            return Ok(Vec::new());
+        }
+        let iface = &op.args[1];
+        let link = r.query(&Cmd::new(IFCONFIG, &[iface.as_str()]))?;
+        let old_gateway = op.args[0].parse::<Ipv4Addr>()?;
+        if !link.ok || !can_restore_gateway(&link.stdout, old_gateway) {
+            // The tunnel's own default disappears when the device closes.
+            return Ok(Vec::new());
+        }
+        Ok(cmds)
+    }
+
     fn undo_cmds(&self, op: &UndoOp) -> Result<Vec<Cmd>> {
         let a = &op.args;
         match op.kind.as_str() {
@@ -837,6 +901,24 @@ mod tests {
     use super::*;
 
     const ROUTE_GET_DEFAULT: &str = "   route to: default\ndestination: default\n       mask: default\n    gateway: 172.20.10.1\n  interface: en0\n      flags: <UP,GATEWAY,DONE,STATIC,PRCLONING,GLOBAL>\n recvpipe  sendpipe  ssthresh  rtt,msec    rttvar  hopcount      mtu     expire\n       0         0         0         0         0         0      1500         0 \n";
+
+    #[test]
+    fn disconnected_gateway_is_not_restored() {
+        let link = "inet 10.0.0.3 netmask 0xffffff00";
+        let gateway = Ipv4Addr::new(10, 0, 0, 1);
+        assert!(can_restore_gateway(link, gateway));
+        assert!(!can_restore_gateway(&format!("{link}\nstatus: inactive"), gateway));
+        assert!(!can_restore_gateway(link, Ipv4Addr::new(10, 0, 1, 1)));
+        assert!(!can_restore_gateway("", gateway));
+    }
+
+    #[test]
+    fn waiting_firewall_allows_dhcp_and_local_proxy_before_block() {
+        let rules = waiting_rules("en0", 1080);
+        assert!(rules.contains("port 68 to any port 67"));
+        assert!(rules.contains("to (en0:network) port 1080"));
+        assert!(rules.ends_with("block return out quick on en0 all\n"));
+    }
 
     #[test]
     fn route_get_default() {

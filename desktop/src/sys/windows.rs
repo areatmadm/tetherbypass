@@ -213,6 +213,14 @@ impl Platform for Windows {
         })
     }
 
+    fn connected(&self, r: &Runner, net: &NetInfo) -> Result<bool> {
+        let script = format!(
+            "$ErrorActionPreference='Stop'; Get-NetIPConfiguration -InterfaceIndex {} -ErrorAction SilentlyContinue | Where-Object {{ $_.NetAdapter.Status -eq 'Up' -and $_.IPv4Address.IPAddress -contains '{}' -and $_.IPv4DefaultGateway.NextHop -contains '{}' }} | ForEach-Object {{ 'connected' }}",
+            net.ifindex, net.addr, net.gateway
+        );
+        Ok(r.query_ok(&powershell(&script))?.trim() == "connected")
+    }
+
     fn configure(&self, r: &Runner, ctx: &UpCtx, j: &mut Journal) -> Result<()> {
         let tun = ctx.tun.as_str();
         if ctx.capture_scoped || ctx.takeover_default {
