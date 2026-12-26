@@ -7,7 +7,7 @@ import Network
 /// header on the way back. Confined to the server queue.
 final class UDPAssociation {
     /// Outbound flows per association; the least recently used one is evicted beyond this.
-    static let maxOutboundFlows = 128
+    static let maxOutboundFlows = 256
     /// Datagrams held while an outbound flow is still being set up (DNS, path).
     static let maxPending = 32
     /// A DNS query's own flow is dropped this long after the query if no answer came.
@@ -187,6 +187,7 @@ final class UDPAssociation {
             let candidates = oneShots.isEmpty ? Array(outbound.values) : oneShots
             if let oldest = candidates.min(by: { $0.lastUsed < $1.lastUsed }) {
                 remove(oldest)
+                server.noteFlowEvicted(id, flows: Self.maxOutboundFlows)
             }
         }
         let entry = Outbound(slot: slot, now: now)

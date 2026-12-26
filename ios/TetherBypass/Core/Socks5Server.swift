@@ -25,6 +25,11 @@ final class Socks5Server {
     static let bonjourType = "_tetherbypass._tcp"
     static let bonjourName = "TetherBypass"
     static let maxAssociations = 2048
+    /// Descriptors kept free for listeners, Bonjour, the path monitor and the system itself.
+    static let fdReserve = 96
+    /// An association younger than this (since its last datagram) is never reclaimed to make
+    /// room for a new TCP connection.
+    static let reclaimMinIdle: UInt64 = 5_000_000_000
 
     let queue = DispatchQueue(label: "local.tetherbypass.proxy", qos: .userInitiated)
     let stats = ProxyStats()
@@ -43,6 +48,9 @@ final class Socks5Server {
     private var udpControls: [UInt64: TCPSession] = [:]
     private var associations: [UInt64: UDPAssociation] = [:]
     private var nextID: UInt64 = 1
+    /// Soft RLIMIT_NOFILE after `raiseFileDescriptorLimit()`. iOS starts at 256: without the
+    /// raise, ~120 simultaneous connections end in EMFILE (reported as SOCKS reply 0x01).
+    private var fdLimit = 256
     private var sweepTimer: DispatchSourceTimer?
     private var lastThrottledLog: [String: UInt64] = [:]
     // NAT64 (see Nat64.swift)
@@ -251,6 +259,41 @@ final class Socks5Server {
         pathMonitor = monitor
     }
 
+    // MARK: - Resource limits
+
+    /// Descriptors the server may use (the rest is reserve).
+    private var fdBudget: Int {
+        max(64, fdLimit - Self.fdReserve)
+    }
+
+    /// Rough descriptor use: two sockets per TCP session (one for a UDP control connection) plus
+    /// one per outbound UDP flow. Deliberately a slight over-estimate.
+    private var fdEstimate: Int {
+        sessions.count * 2 + stats.snapshot().udpOutboundFlows
+    }
+
+    /// Closes the least recently active associations (idle for at least `reclaimMinIdle`) until
+    /// `needed` more descriptors fit. Returns whether they fit.
+    private func makeRoom(_ needed: Int) -> Bool {
+        let now = DispatchTime.now().uptimeNanoseconds
+        while fdEstimate + needed > fdBudget {
+            guard let oldest = associations.values.min(by: { $0.lastActivity < $1.lastActivity }),
+                  now &- oldest.lastActivity >= Self.reclaimMinIdle else {
+                return false
+            }
+            stats.update { $0.limitEvicted += 1 }
+            logThrottled("limit-evict", "한도 도달: 유휴 UDP 연결 회수 (FD 추정 \(fdEstimate)/\(fdBudget), 세션 \(sessions.count))")
+            oldest.close()
+        }
+        return true
+    }
+
+    /// Called by an association that had to drop an outbound flow to stay under its own cap.
+    func noteFlowEvicted(_ association: UInt64, flows: Int) {
+        stats.update { $0.limitEvicted += 1 }
+        logThrottled("limit-flows", "한도 도달: UDP 연결 하나가 대상 \(flows)곳을 넘어 가장 오래된 흐름을 닫음")
+    }
+
     // MARK: - Session bookkeeping
 
     func sessionDidClose(_ session: TCPSession) {
@@ -280,7 +323,8 @@ final class Socks5Server {
             setState(.failed("포트 번호가 올바르지 않습니다"))
             return
         }
-        Self.raiseFileDescriptorLimit()
+        fdLimit = Self.raiseFileDescriptorLimit()
+        log.add("파일 디스크립터 한도 \(fdLimit) (사용 예산 \(fdBudget))")
         tcpReady = false
         udpReady = false
         setState(.starting)
@@ -369,6 +413,15 @@ final class Socks5Server {
             connection.cancel()
             return
         }
+        // Each session costs up to two descriptors. Past the budget the kernel would start
+        // failing socket() with EMFILE for everything, DNS and WireGuard relays included.
+        guard makeRoom(2) else {
+            stats.update { $0.limitRejected += 1 }
+            logThrottled("limit-tcp", "한도 도달: 새 TCP 연결 거부 (FD 추정 \(fdEstimate)/\(fdBudget), 세션 \(sessions.count), UDP 연결 \(associations.count)). 클라이언트에는 인사 단계에서 연결 종료로 보입니다.")
+            connection.start(queue: queue)
+            connection.cancel()
+            return
+        }
         let id = nextID
         nextID += 1
         let session = TCPSession(id: id, client: connection, server: self)
@@ -387,8 +440,10 @@ final class Socks5Server {
             connection.cancel()
             return
         }
-        if associations.count >= Self.maxAssociations,
+        if associations.count >= Self.maxAssociations || fdEstimate + 1 > fdBudget,
            let oldest = associations.values.min(by: { $0.lastActivity < $1.lastActivity }) {
+            stats.update { $0.limitEvicted += 1 }
+            logThrottled("limit-udp", "한도 도달: 가장 오래된 UDP 연결 회수 (연결 \(associations.count)/\(Self.maxAssociations), FD 추정 \(fdEstimate)/\(fdBudget))")
             oldest.close()
         }
         let id = nextID
@@ -487,13 +542,17 @@ final class Socks5Server {
     }
 
     /// A busy tethered PC easily holds a few hundred connections (two sockets each).
-    private static func raiseFileDescriptorLimit() {
+    /// Returns the soft limit in effect afterwards (read back, because setrlimit may be refused).
+    private static func raiseFileDescriptorLimit() -> Int {
         var limit = rlimit()
-        guard getrlimit(RLIMIT_NOFILE, &limit) == 0 else { return }
+        guard getrlimit(RLIMIT_NOFILE, &limit) == 0 else { return 256 }
         let wanted = min(rlim_t(OPEN_MAX), limit.rlim_max)
         if limit.rlim_cur < wanted {
-            limit.rlim_cur = wanted
-            _ = setrlimit(RLIMIT_NOFILE, &limit)
+            var raised = limit
+            raised.rlim_cur = wanted
+            _ = setrlimit(RLIMIT_NOFILE, &raised)
+            if getrlimit(RLIMIT_NOFILE, &limit) != 0 { return 256 }
         }
+        return Int(min(limit.rlim_cur, rlim_t(OPEN_MAX)))
     }
 }

@@ -14,6 +14,10 @@ struct ProxyStatsSnapshot: Equatable {
     var udpDatagramsUp: UInt64 = 0
     var udpDatagramsDown: UInt64 = 0
     var udpDropped: UInt64 = 0
+    /// New TCP connections refused because the descriptor budget was used up.
+    var limitRejected: UInt64 = 0
+    /// Idle or oldest UDP associations / outbound flows closed early to stay inside a limit.
+    var limitEvicted: UInt64 = 0
     /// Payload bytes client → internet (TCP + UDP).
     var bytesUp: UInt64 = 0
     /// Payload bytes internet → client (TCP + UDP).

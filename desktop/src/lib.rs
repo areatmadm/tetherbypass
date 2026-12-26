@@ -11,5 +11,6 @@ pub mod socks5;
 pub mod stop;
 pub mod state;
 pub mod sys;
+pub mod throttle;
 pub mod tunnel;
 pub mod waitstate;
