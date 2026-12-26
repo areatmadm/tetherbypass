@@ -46,6 +46,7 @@ PC 앱/VPN ─▶ 가상 NIC(utun) ─▶ tb ─SOCKS5─▶ 폰 앱 ─▶ 셀�
 - Mac에서 Galaxy가 제공하는 USB RNDIS를 인식했으나 네트워크 인터페이스가 생성되지 않아 USB 테더링 종단 테스트는 보류했습니다. **macOS용 USB RNDIS 드라이버는 후속 프로젝트**입니다.
 
 macOS에서는 [메뉴바 앱](desktop/README.md#macos-메뉴바-앱)에서 터널을 시작하고 중지할 수 있습니다.
+릴리스의 `TetherBypass-*-macOS-arm64.zip`을 풀고 `TetherBypass.app`을 **응용 프로그램(Applications) 폴더로 옮긴 뒤** 실행하세요. 처음 시작할 때 관리자 인증 창이 나타납니다.
 
 ## 터미널에서 빠른 사용 (iPhone 또는 Galaxy + Mac)
 

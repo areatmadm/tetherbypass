@@ -64,6 +64,8 @@ tb status
 
 ## macOS 메뉴바 앱
 
+릴리스 ZIP(`TetherBypass-*-macOS-arm64.zip`)을 받았다면 압축을 풀고 `TetherBypass.app`을 **응용 프로그램(Applications) 폴더로 옮긴 뒤** 실행하세요. 직접 빌드한 경우에는 아래 내용을 따릅니다.
+
 개발 환경에서 `desktop/macos/build-app.sh`를 실행하면 `desktop/target/TetherBypass.app`이 생성됩니다. Finder에서 앱을 열고 메뉴바의 네트워크 아이콘을 클릭하세요. **시작**을 누른 뒤 macOS 관리자 인증 창을 승인하고 휴대폰 핫스팟에 연결합니다. WireGuard를 함께 쓰려면 시작 전에 **WireGuard 호환 모드**를 켜세요.
 
 앱은 터미널에서 실행한 시스템 터널의 상태도 표시합니다. **중지**는 실행 중인 `tb`에 정상 종료를 요청합니다. **로그 보기**에는 메뉴바에서 시작한 터널의 로그가 표시되며, 터미널에서 시작한 터널은 해당 터미널에서 로그를 확인할 수 있습니다. 빌드 스크립트는 이 Mac에서 테스트할 수 있도록 앱을 임시 서명합니다.
