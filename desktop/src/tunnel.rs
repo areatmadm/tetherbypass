@@ -287,6 +287,14 @@ async fn wait_wifi(o: &UpOpts) -> Result<Option<(NetInfo, bool)>> {
     }
 }
 
+/// Run the (blocking) network detection on a blocking thread, so a slow
+/// system command cannot keep the signal handling from being polled.
+async fn detect_off_thread(r: Runner) -> Result<NetInfo> {
+    tokio::task::spawn_blocking(move || sys::platform().detect(&r))
+        .await
+        .context("네트워크 감지 작업이 중단되었습니다")?
+}
+
 pub async fn up(o: UpOpts) -> Result<()> {
     up_with_stop(o, None).await
 }
@@ -331,7 +339,13 @@ pub async fn up_with_stop(o: UpOpts, stop: Option<&tokio::sync::Notify>) -> Resu
     match State::load(&path) {
         Ok(None) => {}
         Ok(Some(old)) => {
-            if old.pid != std::process::id() && plat.pid_alive(old.pid) {
+            // On macOS the lock above proves that no other `tb up` is alive, so
+            // a live pid in the file is a reused one (the state is stale).
+            #[cfg(target_os = "macos")]
+            let owner_alive = _lock.is_none() && plat.pid_alive(old.pid);
+            #[cfg(not(target_os = "macos"))]
+            let owner_alive = plat.pid_alive(old.pid);
+            if old.pid != std::process::id() && owner_alive {
                 bail!(
                     "tb up 이 이미 실행 중입니다 (pid {}). 먼저 그쪽을 Ctrl-C 로 종료하세요.\n\
                      실행 중이 아닌데 이 메시지가 나오면 `tb down --force` 로 정리하세요.",
@@ -402,7 +416,7 @@ pub async fn up_with_stop(o: UpOpts, stop: Option<&tokio::sync::Notify>) -> Resu
         }
         loop {
             let attempt = async {
-                let net = guard.plat.detect(&r)?;
+                let net = detect_off_thread(r).await?;
                 let phone = o.phone.unwrap_or(net.gateway);
                 if let Some(iface) = &o.wait {
                     if net.iface != *iface || !net.subnet().contains(phone) || net.prefix == 0 {
@@ -424,7 +438,7 @@ pub async fn up_with_stop(o: UpOpts, stop: Option<&tokio::sync::Notify>) -> Resu
                     }
                     Err(e) => return Err(e),
                 };
-                if o.wait.is_some() && guard.plat.detect(&r)? != net {
+                if o.wait.is_some() && detect_off_thread(r).await? != net {
                     bail!("점검 중 네트워크가 바뀌었습니다.");
                 }
                 Ok((net, phone, proxy, opts.bind, ipv6))
@@ -446,6 +460,17 @@ pub async fn up_with_stop(o: UpOpts, stop: Option<&tokio::sync::Notify>) -> Resu
     let Some((net, phone, proxy, bind, ipv6_ok)) = ready else {
         return guard.run();
     };
+
+    // A stop request that arrived while the last probe was finishing must win:
+    // never create the TUN or apply routes/DNS/firewall after it.
+    tokio::select! {
+        biased;
+        sig = wait_for_stop(&mut shutdown, stop) => {
+            println!("\n{sig} 수신 → 설정을 적용하지 않고 종료합니다.");
+            return guard.run();
+        }
+        () = std::future::ready(()) => {}
+    }
 
     let (device, tun_name) = if o.dry_run {
         println!("• TUN 장치 생성");
@@ -565,13 +590,14 @@ pub async fn up_with_stop(o: UpOpts, stop: Option<&tokio::sync::Notify>) -> Resu
     };
     // Stop the maintenance loop and wait for an in-flight check to finish, so
     // it cannot re-apply a setting right after the teardown below removed it.
+    // The wait is bounded: a hung system command must never keep the teardown
+    // (and with it the firewall and DNS changes) from running.
     maint_stop.notify_one();
-    // On Windows `maintain` is a no-op and the in-flight check is only a
-    // PowerShell query, so a hung query must not delay the restoration.
-    #[cfg(windows)]
-    let _ = tokio::time::timeout(Duration::from_secs(5), maint).await;
-    #[cfg(not(windows))]
-    let _ = maint.await;
+    let mut maint = maint;
+    if tokio::time::timeout(Duration::from_secs(5), &mut maint).await.is_err() {
+        maint.abort();
+        eprintln!("  경고: 설정 유지 점검이 끝나지 않아 기다리지 않고 복구를 진행합니다.");
+    }
     // The engine future (and with it the TUN device) is gone at this point;
     // the kill switch is still in place until the next line removes it.
     println!("• 설정 복구");
@@ -669,6 +695,44 @@ fn try_lock(path: &std::path::Path) -> Result<Option<std::fs::File>> {
 
 #[cfg(target_os = "macos")]
 pub fn stop() -> Result<()> {
+    stop_with(&crate::stop::RealProcs, crate::stop::TERM_WAIT, crate::stop::KILL_WAIT)
+}
+
+/// Run the stop, then prove the result: our firewall anchor must be empty
+/// (flushed when it is not) and no state file may remain.
+#[cfg(target_os = "macos")]
+fn stop_with(procs: &dyn crate::stop::Procs, term_wait: Duration, kill_wait: Duration) -> Result<()> {
+    stop_inner(procs, term_wait, kill_wait)?;
+    let platform = sys::platform();
+    let r = Runner::new(false, false);
+    // Only when no tunnel is left may the anchor be flushed unconditionally.
+    for cmd in platform.stateless_cleanup() {
+        let _ = r.mutate(&cmd);
+    }
+    let rules = sys::macos::leftover_pf_rules(&r);
+    let state_left = std::fs::symlink_metadata(platform.state_path()).is_ok();
+    match (rules, state_left) {
+        (Some(0), false) => println!("확인: 터널 프로세스 없음, 상태 파일 없음, 방화벽 규칙 0개."),
+        (rules, state_left) => bail!(
+            "정리가 끝나지 않았습니다 (상태 파일 {}, 방화벽 규칙 {}). '네트워크 복구'를 누르거나 sudo tb down 을 실행하세요.",
+            if state_left { "남음" } else { "없음" },
+            rules.map_or("확인 불가".to_string(), |n| format!("{n}개 남음"))
+        ),
+    }
+    Ok(())
+}
+
+/// `tb stop`: ends the running tunnel (SIGTERM, then SIGKILL after a bounded
+/// wait) and restores the network. When no tunnel process is running any more
+/// it restores the network from the state file instead, so the command
+/// converges in every case instead of just sending a signal.
+#[cfg(target_os = "macos")]
+fn stop_inner(
+    procs: &dyn crate::stop::Procs,
+    term_wait: Duration,
+    kill_wait: Duration,
+) -> Result<()> {
+    use crate::stop::{plan, terminate, tunnel_running, Outcome, Plan};
     use std::os::unix::fs::MetadataExt;
 
     let platform = sys::platform();
@@ -677,39 +741,82 @@ pub fn stop() -> Result<()> {
     }
     // Signalling is limited to the system instance, not a test state override.
     let path = platform.state_path();
-    let meta = std::fs::symlink_metadata(&path)?;
+    let meta = match std::fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            println!("결과: 실행 중인 터널이 없습니다.");
+            return Ok(());
+        }
+        Err(e) => return Err(e.into()),
+    };
     if !meta.is_file() || meta.uid() != 0 || meta.mode() & 0o022 != 0 {
         bail!("시스템 상태 파일의 소유권 또는 권한이 올바르지 않습니다.");
     }
-    let state = State::load(&path)?.context("실행 중인 터널이 없습니다.")?;
-    if !platform.pid_alive(state.pid) || try_lock(&path)?.is_some() {
-        bail!("실행 중인 터널이 없습니다. 복구하려면 tb down을 사용하세요.");
-    }
-    let pid = i32::try_from(state.pid)?;
-    let mut executable = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
-    let count = unsafe {
-        libc::proc_pidpath(pid, executable.as_mut_ptr().cast(), executable.len() as u32)
+    let Some(state) = State::load(&path)? else {
+        println!("결과: 실행 중인 터널이 없습니다.");
+        return Ok(());
     };
-    let path_bytes = executable.split(|byte| *byte == 0).next().unwrap_or_default();
-    if count <= 0 || path_bytes.rsplit(|byte| *byte == b'/').next() != Some(b"tb") {
-        bail!("실행 중인 tb 프로세스를 확인할 수 없습니다.");
+    let lock = try_lock(&path)?;
+    let running = tunnel_running(procs, state.pid);
+    match plan(running, procs.alive(state.pid), lock.is_none()) {
+        Plan::Busy => bail!("다른 tb가 시작하거나 복구하는 중입니다. 잠시 후 다시 시도하세요."),
+        Plan::Recover { force } => {
+            println!("• 실행 중인 터널이 없습니다. 상태 파일로 네트워크를 복구합니다.");
+            down(false, force, 0)?;
+            println!("결과: 네트워크를 복구했습니다.");
+            return Ok(());
+        }
+        Plan::Terminate => {}
     }
-    if unsafe { libc::kill(pid, libc::SIGTERM) } != 0 {
-        return Err(std::io::Error::last_os_error().into());
+    println!("• 종료를 요청했습니다 (pid {}). 최대 {}초 기다립니다.", state.pid, term_wait.as_secs());
+    let outcome = terminate(procs, state.pid, term_wait, kill_wait)?;
+    // A normal exit removes the state file itself. Anything left means the
+    // teardown had problems or the process was killed before finishing it.
+    let leftover = State::load(&path).ok().flatten().is_some();
+    if leftover {
+        if outcome == Outcome::Forced {
+            println!("• 터널이 응답하지 않아 강제로 종료했습니다. 네트워크를 복구합니다.");
+        } else {
+            println!("• 종료 중 복구하지 못한 설정이 남아 있어 다시 복구합니다.");
+        }
+        // Wait for the exiting process to release the lock, then hold it.
+        let mut held = None;
+        for _ in 0..40 {
+            held = try_lock(&path)?;
+            if held.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _held = held.context("종료한 tb가 잠금을 놓지 않았습니다. 잠시 후 tb down을 실행하세요.")?;
+        down(false, false, 0)?;
+    }
+    match outcome {
+        Outcome::Graceful => println!("결과: 정상 종료했습니다."),
+        Outcome::Forced => println!("결과: 강제 종료 후 네트워크를 복구했습니다."),
     }
     Ok(())
+}
+
+/// Menu bar classification of the recorded state. `running` means the pid in
+/// the file is a live `tb` process (a reused pid does not count).
+pub fn classify(state: Option<&State>, running: bool) -> &'static str {
+    match state {
+        None => "off",
+        Some(_) if !running => "stale",
+        Some(st) if st.tun == "waiting" => "waiting",
+        Some(_) => "active",
+    }
 }
 
 pub fn brief_status() -> Result<()> {
     let platform = sys::platform();
     let state = State::load(&state_path(platform.as_ref()))?;
-    let status = match state {
-        None => "off",
-        Some(state) if !platform.pid_alive(state.pid) => "stale",
-        Some(state) if state.tun == "waiting" => "waiting",
-        Some(_) => "active",
-    };
-    println!("{status}");
+    #[cfg(target_os = "macos")]
+    let running = state.as_ref().is_some_and(|s| crate::stop::tunnel_running(&crate::stop::RealProcs, s.pid));
+    #[cfg(not(target_os = "macos"))]
+    let running = state.as_ref().is_some_and(|s| platform.pid_alive(s.pid));
+    println!("{}", classify(state.as_ref(), running));
     Ok(())
 }
 
@@ -782,4 +889,21 @@ pub async fn probe_cmd(phone: Option<Ipv4Addr>, port: u16, dns: IpAddr, verbose:
         }
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod classify_tests {
+    use super::*;
+
+    #[test]
+    fn classify_states() {
+        let waiting = State { pid: 5, tun: "waiting".into(), ..State::default() };
+        let active = State { pid: 5, tun: "utun9".into(), ..State::default() };
+        assert_eq!(classify(None, false), "off");
+        assert_eq!(classify(Some(&waiting), true), "waiting");
+        assert_eq!(classify(Some(&active), true), "active");
+        // dead or reused pid: the machine needs recovery, not a stop
+        assert_eq!(classify(Some(&waiting), false), "stale");
+        assert_eq!(classify(Some(&active), false), "stale");
+    }
 }

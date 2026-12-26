@@ -93,6 +93,10 @@ enum Command {
         /// 자세한 출력 (-v 명령 표시, -vv 흐름별 로그, -vvv 패킷 수준)
         #[arg(short, long, action = clap::ArgAction::Count)]
         verbose: u8,
+        /// [macOS, 메뉴바 앱용] 새 세션으로 분리해 부모 셸/터미널이 끝나도 계속 실행
+        #[cfg(target_os = "macos")]
+        #[arg(long, hide = true)]
+        detach: bool,
     },
     /// 비정상 종료 뒤 상태 파일을 보고 경로/DNS/방화벽을 복구
     Down {
@@ -202,7 +206,17 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             udp_timeout,
             dry_run,
             verbose,
+            #[cfg(target_os = "macos")]
+            detach,
         } => {
+            // A new session keeps the tunnel from receiving the SIGHUP of a
+            // closing shell / terminal that started it in the background.
+            #[cfg(target_os = "macos")]
+            if detach {
+                // SAFETY: setsid has no memory-safety preconditions; failure
+                // (already a session leader) is harmless.
+                unsafe { libc::setsid() };
+            }
             tb::logger::init(verbose);
             let opts = UpOpts {
                 wait_wifi,

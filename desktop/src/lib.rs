@@ -7,6 +7,8 @@ pub mod logger;
 pub mod netbind;
 pub mod probe;
 pub mod socks5;
+#[cfg(target_os = "macos")]
+pub mod stop;
 pub mod state;
 pub mod sys;
 pub mod tunnel;

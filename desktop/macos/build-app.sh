@@ -24,7 +24,7 @@ cp "$desktop_dir/macos/Info.plist" "$app/Contents/Info.plist"
 cp "$desktop_dir/target/release/tb" "$app/Contents/MacOS/tb"
 xcrun swiftc -O -parse-as-library -target "$arch-apple-macos13.0" \
     -module-cache-path "$desktop_dir/target/swift-module-cache" \
-    "$desktop_dir/macos/TetherBypass.swift" -o "$app/Contents/MacOS/TetherBypass"
+    "$desktop_dir/macos/Core.swift" "$desktop_dir/macos/TetherBypass.swift" -o "$app/Contents/MacOS/TetherBypass"
 codesign --force --sign - "$app/Contents/MacOS/tb"
 codesign --force --sign - "$app"
 printf '%s\n' "$app"
