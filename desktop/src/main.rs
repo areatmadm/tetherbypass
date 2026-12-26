@@ -109,6 +109,9 @@ enum Command {
         /// off, waiting, active, stale 중 하나를 출력
         #[arg(long)]
         brief: bool,
+        /// --brief 와 함께: 대기 중이면 둘째 줄에 이유(탭 구분)를 출력
+        #[arg(long, requires = "brief")]
+        reason: bool,
         #[arg(short, long, action = clap::ArgAction::Count)]
         verbose: u8,
     },
@@ -200,7 +203,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         }
         #[cfg(target_os = "macos")]
         Command::Stop => tunnel::stop(),
-        Command::Status { brief: true, .. } => tunnel::brief_status(),
+        Command::Status { brief: true, reason, .. } => tunnel::brief_status(reason),
         Command::Status { verbose, .. } => {
             tb::logger::init(verbose);
             tunnel::status(verbose)

@@ -80,6 +80,7 @@ private final class TunnelModel: ObservableObject {
     @Published var state: TunnelState = .unavailable
     @Published var busy = false
     @Published var message: String?
+    @Published var waitReason: [String] = []
     @Published var log = ""
     let executable = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/tb").path
     private var polling = false
@@ -94,12 +95,17 @@ private final class TunnelModel: ObservableObject {
         let executable = executable
         Task {
             let snapshot = await Task.detached {
-                let result = Engine.run("/usr/bin/env", ["-u", "TB_STATE_FILE", executable, "status", "--brief"])
+                let result = Engine.run("/usr/bin/env", ["-u", "TB_STATE_FILE", executable, "status", "--brief", "--reason"])
                 return (result, Engine.tail())
             }.value
+            // First line: state. Optional second line: tab separated wait reason.
+            let lines = snapshot.0.output.split(separator: "\n", omittingEmptySubsequences: true)
             state = snapshot.0.status == 0
-                ? TunnelState(rawValue: snapshot.0.output.trimmingCharacters(in: .whitespacesAndNewlines)) ?? .unavailable
+                ? TunnelState(rawValue: lines.first.map { $0.trimmingCharacters(in: .whitespaces) } ?? "") ?? .unavailable
                 : .unavailable
+            waitReason = state == .waiting && lines.count > 1
+                ? lines[1].split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
+                : []
             log = snapshot.1
             polling = false
         }
@@ -155,6 +161,29 @@ private final class TunnelModel: ObservableObject {
     }
 }
 
+/// Explains why the wait phase has not finished, from the reason code the
+/// `tb` process wrote (see `waitstate.rs`). Unknown or missing codes fall back
+/// to the generic hotspot hint.
+private func waitingMessage(_ reason: [String]) -> String {
+    func arg(_ i: Int) -> String { i < reason.count ? reason[i] : "?" }
+    switch reason.first ?? "" {
+    case "other-default":
+        return "기본 네트워크가 다른 연결(\(arg(1)))입니다. Wi-Fi가 핫스팟에 연결돼 있어도 USB·이더넷 등 다른 연결이 우선이면 대기가 끝나지 않습니다. 그 연결을 끄세요."
+    case "phone-offlink":
+        return "폰 주소(\(arg(1)))가 현재 Wi-Fi 네트워크 안에 없습니다. 핫스팟에 연결했는지 확인하세요."
+    case "probing":
+        return "핫스팟에 연결됨. 폰 앱의 프록시(\(arg(1)))를 확인하는 중입니다…"
+    case "proxy":
+        return "Wi-Fi는 연결됐지만 폰 앱의 프록시(\(arg(1)):\(arg(2)))에 접속할 수 없습니다. 폰 앱이 실행 중인지, 포트가 폰 앱과 같은지, 연결한 Wi-Fi가 폰 핫스팟이 맞는지 확인하세요. (\(arg(3)))"
+    case "changed":
+        return "점검하는 동안 네트워크가 바뀌었습니다. 다시 확인하는 중입니다…"
+    case "configuring":
+        return "핫스팟 확인됨. 터널을 설정하는 중입니다…"
+    default:
+        return "Mac을 휴대폰 핫스팟에 연결하세요."
+    }
+}
+
 @main
 @MainActor
 private struct TetherBypassApp: App {
@@ -171,7 +200,7 @@ private struct TetherBypassApp: App {
                     ProgressView().controlSize(.small)
                 }
                 if model.state == .waiting {
-                    Text("Mac을 휴대폰 핫스팟에 연결하세요.")
+                    Text(waitingMessage(model.waitReason))
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }

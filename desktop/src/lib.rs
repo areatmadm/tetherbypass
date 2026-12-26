@@ -9,3 +9,4 @@ pub mod socks5;
 pub mod state;
 pub mod sys;
 pub mod tunnel;
+pub mod waitstate;
