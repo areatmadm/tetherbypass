@@ -9,6 +9,7 @@
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 
@@ -74,6 +75,73 @@ pub struct Output {
     pub stderr: String,
 }
 
+/// Longest a single external command may run. A hung `networksetup`,
+/// `scutil` or `pfctl` must not make shutdown (and so `tb stop`) wait forever.
+pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Run `cmd`, killing it when it does not finish within `timeout`.
+fn exec_with_timeout(cmd: &Cmd, timeout: Duration) -> Result<Output> {
+    use std::io::{Read, Write};
+    use std::sync::mpsc;
+
+    let mut c = Command::new(&cmd.prog);
+    c.args(&cmd.args).stdout(Stdio::piped()).stderr(Stdio::piped());
+    c.stdin(if cmd.stdin.is_some() { Stdio::piped() } else { Stdio::null() });
+    let mut child = c
+        .spawn()
+        .with_context(|| format!("명령을 실행할 수 없습니다: {}", cmd.display()))?;
+    if let Some(input) = &cmd.stdin {
+        if let Some(mut si) = child.stdin.take() {
+            // A command that exits early closes the pipe; its exit status
+            // is what gets reported. Written from a thread so a command that
+            // never reads cannot block us.
+            let input = input.clone().into_bytes();
+            std::thread::spawn(move || {
+                let _ = si.write_all(&input);
+            });
+        }
+    }
+    let mut readers = Vec::new();
+    for stream in [
+        child.stdout.take().map(|s| Box::new(s) as Box<dyn Read + Send>),
+        child.stderr.take().map(|s| Box::new(s) as Box<dyn Read + Send>),
+    ] {
+        let (tx, rx) = mpsc::channel();
+        if let Some(mut stream) = stream {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = stream.read_to_end(&mut buf);
+                let _ = tx.send(buf);
+            });
+        }
+        readers.push(rx);
+    }
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!("명령이 {}초 안에 끝나지 않아 중단했습니다: {}", timeout.as_secs(), cmd.display());
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(e) => {
+                return Err(e).with_context(|| format!("명령 결과를 읽을 수 없습니다: {}", cmd.display()));
+            }
+        }
+    };
+    // A grandchild may keep the pipe open; do not wait for it indefinitely.
+    let collect = |rx: &mpsc::Receiver<Vec<u8>>| rx.recv_timeout(Duration::from_secs(2)).unwrap_or_default();
+    let stdout = collect(&readers[0]);
+    let stderr = collect(&readers[1]);
+    Ok(Output {
+        ok: status.success(),
+        stdout: String::from_utf8_lossy(&stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr).into_owned(),
+    })
+}
+
 /// Executes commands; knows about dry-run.
 #[derive(Debug, Clone, Copy)]
 pub struct Runner {
@@ -87,28 +155,7 @@ impl Runner {
     }
 
     fn exec(&self, cmd: &Cmd) -> Result<Output> {
-        let mut c = Command::new(&cmd.prog);
-        c.args(&cmd.args).stdout(Stdio::piped()).stderr(Stdio::piped());
-        c.stdin(if cmd.stdin.is_some() { Stdio::piped() } else { Stdio::null() });
-        let mut child = c
-            .spawn()
-            .with_context(|| format!("명령을 실행할 수 없습니다: {}", cmd.display()))?;
-        if let Some(input) = &cmd.stdin {
-            use std::io::Write;
-            if let Some(mut si) = child.stdin.take() {
-                // A command that exits early closes the pipe; its exit status
-                // is what gets reported.
-                let _ = si.write_all(input.as_bytes());
-            }
-        }
-        let out = child
-            .wait_with_output()
-            .with_context(|| format!("명령 결과를 읽을 수 없습니다: {}", cmd.display()))?;
-        Ok(Output {
-            ok: out.status.success(),
-            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        })
+        exec_with_timeout(cmd, COMMAND_TIMEOUT)
     }
 
     /// Run a read-only command. Executed even in dry-run mode.
@@ -468,6 +515,18 @@ mod tests {
         // A command that would fail loudly if it were really executed.
         let out = r.mutate(&Cmd::new("/nonexistent/definitely-not-here", &["x"])).unwrap();
         assert!(out.ok);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hung_command_is_killed_at_the_timeout() {
+        let started = Instant::now();
+        let err = exec_with_timeout(&Cmd::new("sleep", &["30"]), Duration::from_millis(300)).unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(format!("{err:#}").contains("끝나지 않아"));
+        // A command that finishes in time is unaffected, large output included.
+        let out = exec_with_timeout(&Cmd::new("sh", &["-c", "yes | head -c 300000"]), Duration::from_secs(10)).unwrap();
+        assert_eq!(out.stdout.len(), 300000);
     }
 
     #[cfg(unix)]

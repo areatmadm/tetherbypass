@@ -183,6 +183,13 @@ impl State {
         }
         let tmp = path.with_extension("state.tmp");
         std::fs::write(&tmp, self.serialize())?;
+        // Do not depend on the caller's umask: `tb stop` refuses a state file
+        // that is group/world writable, and other users read it for status.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644))?;
+        }
         std::fs::rename(&tmp, path)?;
         Ok(())
     }
@@ -247,6 +254,21 @@ mod tests {
         let st = State::parse("tb-state\t1\npid\t7\nfuture\tthing\n").unwrap();
         assert_eq!(st.pid, 7);
         assert!(st.undo.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saved_file_mode_ignores_umask() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("tb-state-mode-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tb.state");
+        // Pre-existing temp file with loose permissions must not leak through.
+        std::fs::write(dir.join("tb.state.tmp"), "x").unwrap();
+        std::fs::set_permissions(dir.join("tb.state.tmp"), std::fs::Permissions::from_mode(0o666)).unwrap();
+        sample().save(&path).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o644);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
