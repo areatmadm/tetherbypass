@@ -11,6 +11,7 @@ use crate::netbind::{self, BindTo};
 use crate::probe::{self, ProbeOpts};
 use crate::state::State;
 use crate::sys::{self, Journal, NetInfo, Platform, Runner, UpCtx};
+use crate::waitstate::{self, WaitStatus};
 
 #[derive(Debug, Clone)]
 pub struct UpOpts {
@@ -373,6 +374,7 @@ pub async fn up_with_stop(o: UpOpts, stop: Option<&tokio::sync::Notify>) -> Resu
         iface: if o.wait_wifi { "Wi-Fi".into() } else { o.wait.clone().unwrap_or_default() },
         phone: o.phone.unwrap_or(Ipv4Addr::UNSPECIFIED).to_string(),
         started: now_secs(),
+        reason: Vec::new(),
         undo: Vec::new(),
     };
     let mut guard = Teardown {
@@ -414,35 +416,69 @@ pub async fn up_with_stop(o: UpOpts, stop: Option<&tokio::sync::Notify>) -> Resu
                 (net, phone, proxy, bind, ipv6)
             }));
         }
+        let mut last_status: Option<WaitStatus> = None;
+        let mut last_desc = String::new();
         loop {
+            let mut cur: Option<WaitStatus> = None;
             let attempt = async {
-                let net = detect_off_thread(r).await?;
-                let phone = o.phone.unwrap_or(net.gateway);
+                let det = detect_off_thread(r).await;
                 if let Some(iface) = &o.wait {
-                    if net.iface != *iface || !net.subnet().contains(phone) || net.prefix == 0 {
-                        bail!("지정한 핫스팟 연결 대기 중");
+                    let st = waitstate::evaluate(det.as_ref().ok(), iface, o.phone, o.port, None, None);
+                    if matches!(st, WaitStatus::NeedProbe { .. }) {
+                        publish_wait(&mut guard.journal, &mut last_status, st);
+                    } else {
+                        let msg = st.describe();
+                        cur = Some(st);
+                        match &det {
+                            Err(e) => bail!("{msg} ({e:#})"),
+                            Ok(_) => bail!("{msg}"),
+                        }
                     }
                 }
+                let net = det?;
+                let phone = o.phone.unwrap_or(net.gateway);
                 if phone.is_loopback() && !o.dry_run {
                     bail!("루프백 주소는 프록시로 쓸 수 없습니다.");
                 }
                 let proxy = SocketAddr::new(phone.into(), o.port);
-                println!("• {} / 프록시 {proxy}", describe(&net));
+                let desc = format!("• {} / 프록시 {proxy}", describe(&net));
+                // While waiting this runs once per second: print on change only.
+                if o.wait.is_none() || desc != last_desc {
+                    println!("{desc}");
+                    last_desc = desc;
+                }
                 let mut opts = ProbeOpts::new(proxy, o.dns[0]);
                 opts.bind = bind_for(&net, phone);
-                let ipv6 = match probe::run(&opts).await {
+                let probed = probe::run(&opts).await;
+                let ipv6 = match probed {
                     Ok(report) => report.ipv6.unwrap_or(true),
                     Err(e) if o.dry_run => {
                         println!("  경고: 프록시 점검 실패 (dry-run): {e:#}");
                         true
                     }
-                    Err(e) => return Err(e),
+                    Err(e) => {
+                        if let Some(iface) = &o.wait {
+                            let res = Err(format!("{e:#}"));
+                            cur = Some(waitstate::evaluate(Some(&net), iface, o.phone, o.port, Some(&res), None));
+                        }
+                        return Err(e);
+                    }
                 };
-                if o.wait.is_some() && detect_off_thread(r).await? != net {
-                    bail!("점검 중 네트워크가 바뀌었습니다.");
+                if let Some(iface) = &o.wait {
+                    let again = detect_off_thread(r).await.ok();
+                    let ok = Ok(());
+                    let st = waitstate::evaluate(Some(&net), iface, o.phone, o.port, Some(&ok), Some(again.as_ref()));
+                    let changed = st == WaitStatus::LinkChanged;
+                    cur = Some(st);
+                    if changed {
+                        bail!("점검 중 네트워크가 바뀌었습니다.");
+                    }
                 }
                 Ok((net, phone, proxy, opts.bind, ipv6))
             }.await;
+            if let Some(st) = cur {
+                publish_wait(&mut guard.journal, &mut last_status, st);
+            }
             match attempt {
                 Err(e) if o.wait.is_some() => {
                     log::debug!("핫스팟 대기: {e:#}");
@@ -809,14 +845,35 @@ pub fn classify(state: Option<&State>, running: bool) -> &'static str {
     }
 }
 
-pub fn brief_status() -> Result<()> {
+/// Record why the wait phase continues; logs (info) and saves on change only.
+fn publish_wait(journal: &mut Journal, last: &mut Option<WaitStatus>, st: WaitStatus) {
+    if last.as_ref() == Some(&st) {
+        return;
+    }
+    log::info!("핫스팟 대기: {}", st.describe());
+    journal.state.reason = st.reason();
+    if let Err(e) = journal.save() {
+        log::warn!("대기 이유를 기록하지 못했습니다: {e:#}");
+    }
+    *last = Some(st);
+}
+
+pub fn brief_status(with_reason: bool) -> Result<()> {
     let platform = sys::platform();
     let state = State::load(&state_path(platform.as_ref()))?;
     #[cfg(target_os = "macos")]
     let running = state.as_ref().is_some_and(|s| crate::stop::tunnel_running(&crate::stop::RealProcs, s.pid));
     #[cfg(not(target_os = "macos"))]
     let running = state.as_ref().is_some_and(|s| platform.pid_alive(s.pid));
-    println!("{}", classify(state.as_ref(), running));
+    let status = classify(state.as_ref(), running);
+    println!("{status}");
+    // Optional second line (tab separated reason code + arguments) so the
+    // first line keeps its meaning for existing callers.
+    if with_reason && status == "waiting" {
+        if let Some(state) = state.filter(|s| !s.reason.is_empty()) {
+            println!("{}", state.reason.join("\t"));
+        }
+    }
     Ok(())
 }
 

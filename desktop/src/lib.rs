@@ -12,3 +12,4 @@ pub mod stop;
 pub mod state;
 pub mod sys;
 pub mod tunnel;
+pub mod waitstate;

@@ -29,6 +29,15 @@ enum TunnelState: String {
         let first = output.split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
         return TunnelState(rawValue: first.trimmingCharacters(in: .whitespaces)) ?? .unavailable
     }
+
+    /// Second line of `tb status --brief --reason`: the tab separated wait
+    /// reason (code, arguments). Only meaningful while the state is `waiting`.
+    static func parseReason(status: Int32, output: String) -> [String] {
+        guard parse(status: status, output: output) == .waiting else { return [] }
+        let lines = output.split(whereSeparator: \.isNewline)
+        guard lines.count > 1 else { return [] }
+        return lines[1].split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
+    }
 }
 
 /// What the app is doing right now, independent of what `tb` reports.

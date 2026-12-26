@@ -31,6 +31,10 @@ struct CoreTests {
         check(TunnelState.parse(status: 0, output: "active\nreason=x\n") == .active, "first line only")
         check(TunnelState.parse(status: 1, output: "off") == .unavailable, "error status")
         check(TunnelState.parse(status: 0, output: "weird") == .unavailable, "unknown")
+        check(TunnelState.parseReason(status: 0, output: "waiting\nproxy\t172.20.10.1\t1080\trefused\n") == ["proxy", "172.20.10.1", "1080", "refused"], "reason line")
+        check(TunnelState.parseReason(status: 0, output: "waiting\n").isEmpty, "no reason")
+        check(TunnelState.parseReason(status: 0, output: "active\nproxy\tx\n").isEmpty, "reason only while waiting")
+        check(TunnelState.parseReason(status: 1, output: "waiting\nchanged\n").isEmpty, "reason ignored on error")
 
         // stop verdicts
         check(StopReport.verdict(after: .off) == .clean, "off clean")

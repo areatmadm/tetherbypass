@@ -62,6 +62,9 @@ pub struct State {
     pub phone: String,
     /// Unix time the tunnel was started.
     pub started: u64,
+    /// Why the wait phase has not finished yet: a code followed by arguments
+    /// (see `waitstate`). Empty when unknown or not waiting.
+    pub reason: Vec<String>,
     pub undo: Vec<UndoOp>,
 }
 
@@ -112,6 +115,11 @@ impl State {
         line(&["iface", &self.iface]);
         line(&["phone", &self.phone]);
         line(&["started", &self.started.to_string()]);
+        if !self.reason.is_empty() {
+            let mut fields: Vec<&str> = vec!["reason"];
+            fields.extend(self.reason.iter().map(String::as_str));
+            line(&fields);
+        }
         for op in &self.undo {
             let mut fields: Vec<&str> = vec!["undo", &op.kind];
             fields.extend(op.args.iter().map(String::as_str));
@@ -148,6 +156,7 @@ impl State {
                 "iface" => st.iface = value(),
                 "phone" => st.phone = value(),
                 "started" => st.started = value().parse().unwrap_or(0),
+                "reason" => st.reason = fields[1..].to_vec(),
                 "undo" => {
                     if fields.len() < 2 || fields[1].is_empty() {
                         bail!("상태 파일 {}번째 줄: undo 항목에 종류가 없습니다.", no + 2);
@@ -215,6 +224,7 @@ mod tests {
             iface: "en0".into(),
             phone: "172.20.10.1".into(),
             started: 1_766_600_000,
+            reason: Vec::new(),
             undo: vec![
                 UndoOp::new("route-del", &["inet", "0.0.0.0/1", "utun9"]),
                 UndoOp::new("dns-restore", &["Belkin USB-C LAN", "1.1.1.1", "1.0.0.1"]),
@@ -269,6 +279,19 @@ mod tests {
         sample().save(&path).unwrap();
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o644);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn reason_round_trips_and_old_files_still_parse() {
+        let mut st = sample();
+        st.tun = "waiting".into();
+        st.reason = vec!["proxy".into(), "172.20.10.1".into(), "1080".into(), "a\tb".into()];
+        assert_eq!(State::parse(&st.serialize()).unwrap(), st);
+        // Files written before the field existed have no reason.
+        let old = State::parse("tb-state\t1\npid\t7\ntun\twaiting\n").unwrap();
+        assert!(old.reason.is_empty());
+        // A bare `reason` line is tolerated.
+        assert!(State::parse("tb-state\t1\nreason\n").unwrap().reason.is_empty());
     }
 
     #[test]
