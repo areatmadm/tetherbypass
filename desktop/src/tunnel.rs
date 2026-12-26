@@ -559,6 +559,11 @@ pub async fn up_with_stop(o: UpOpts, stop: Option<&tokio::sync::Notify>) -> Resu
     // Stop the maintenance loop and wait for an in-flight check to finish, so
     // it cannot re-apply a setting right after the teardown below removed it.
     maint_stop.notify_one();
+    // On Windows `maintain` is a no-op and the in-flight check is only a
+    // PowerShell query, so a hung query must not delay the restoration.
+    #[cfg(windows)]
+    let _ = tokio::time::timeout(Duration::from_secs(5), maint).await;
+    #[cfg(not(windows))]
     let _ = maint.await;
     // The engine future (and with it the TUN device) is gone at this point;
     // the kill switch is still in place until the next line removes it.
