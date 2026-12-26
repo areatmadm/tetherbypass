@@ -454,6 +454,17 @@ pub async fn up_with_stop(o: UpOpts, stop: Option<&tokio::sync::Notify>) -> Resu
         return guard.run();
     };
 
+    // A stop request that arrived while the last probe was finishing must win:
+    // never create the TUN or apply routes/DNS/firewall after it.
+    tokio::select! {
+        biased;
+        sig = wait_for_stop(&mut shutdown, stop) => {
+            println!("\n{sig} 수신 → 설정을 적용하지 않고 종료합니다.");
+            return guard.run();
+        }
+        () = std::future::ready(()) => {}
+    }
+
     let (device, tun_name) = if o.dry_run {
         println!("• TUN 장치 생성");
         println!("  [dry-run] TUN 장치 생성 (명령 없이 OS API 사용, MTU {}): {DRY_RUN_TUN}", o.mtu);
@@ -680,12 +691,36 @@ pub fn stop() -> Result<()> {
     stop_with(&crate::stop::RealProcs, crate::stop::TERM_WAIT, crate::stop::KILL_WAIT)
 }
 
+/// Run the stop, then prove the result: our firewall anchor must be empty
+/// (flushed when it is not) and no state file may remain.
+#[cfg(target_os = "macos")]
+fn stop_with(procs: &dyn crate::stop::Procs, term_wait: Duration, kill_wait: Duration) -> Result<()> {
+    stop_inner(procs, term_wait, kill_wait)?;
+    let platform = sys::platform();
+    let r = Runner::new(false, false);
+    // Only when no tunnel is left may the anchor be flushed unconditionally.
+    for cmd in platform.stateless_cleanup() {
+        let _ = r.mutate(&cmd);
+    }
+    let rules = sys::macos::leftover_pf_rules(&r);
+    let state_left = std::fs::symlink_metadata(platform.state_path()).is_ok();
+    match (rules, state_left) {
+        (Some(0), false) => println!("확인: 터널 프로세스 없음, 상태 파일 없음, 방화벽 규칙 0개."),
+        (rules, state_left) => bail!(
+            "정리가 끝나지 않았습니다 (상태 파일 {}, 방화벽 규칙 {}). '네트워크 복구'를 누르거나 sudo tb down 을 실행하세요.",
+            if state_left { "남음" } else { "없음" },
+            rules.map_or("확인 불가".to_string(), |n| format!("{n}개 남음"))
+        ),
+    }
+    Ok(())
+}
+
 /// `tb stop`: ends the running tunnel (SIGTERM, then SIGKILL after a bounded
 /// wait) and restores the network. When no tunnel process is running any more
 /// it restores the network from the state file instead, so the command
 /// converges in every case instead of just sending a signal.
 #[cfg(target_os = "macos")]
-fn stop_with(
+fn stop_inner(
     procs: &dyn crate::stop::Procs,
     term_wait: Duration,
     kill_wait: Duration,
@@ -847,4 +882,21 @@ pub async fn probe_cmd(phone: Option<Ipv4Addr>, port: u16, dns: IpAddr, verbose:
         }
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod classify_tests {
+    use super::*;
+
+    #[test]
+    fn classify_states() {
+        let waiting = State { pid: 5, tun: "waiting".into(), ..State::default() };
+        let active = State { pid: 5, tun: "utun9".into(), ..State::default() };
+        assert_eq!(classify(None, false), "off");
+        assert_eq!(classify(Some(&waiting), true), "waiting");
+        assert_eq!(classify(Some(&active), true), "active");
+        // dead or reused pid: the machine needs recovery, not a stop
+        assert_eq!(classify(Some(&waiting), false), "stale");
+        assert_eq!(classify(Some(&active), false), "stale");
+    }
 }

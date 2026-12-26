@@ -2,66 +2,70 @@ import AppKit
 import CoreWLAN
 import SwiftUI
 
-private enum TunnelState: String {
-    case off, waiting, active, stale, unavailable
-
-    var title: String {
-        switch self {
-        case .off: "꺼짐"
-        case .waiting: "핫스팟 연결 대기 중"
-        case .active: "터널 연결됨"
-        case .stale: "네트워크 복구 필요"
-        case .unavailable: "터널 상태를 읽을 수 없음"
-        }
-    }
-
-    var icon: String {
-        switch self {
-        case .off: "network"
-        case .waiting: "clock"
-        case .active: "checkmark.shield.fill"
-        case .stale, .unavailable: "exclamationmark.triangle"
-        }
-    }
-}
-
 private struct CommandResult {
     let status: Int32
     let output: String
+    var timedOut = false
+}
+
+private final class Flag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+    func set() { lock.lock(); value = true; lock.unlock() }
+    var isSet: Bool { lock.lock(); defer { lock.unlock() }; return value }
 }
 
 private enum Engine {
     static let logPath = "/var/run/tetherbypass-menu.log"
 
-    static func run(_ executable: String, _ arguments: [String]) -> CommandResult {
+    /// Runs a process. With `timeout` the process is terminated when it does
+    /// not finish in time, so a hung command can never block the UI forever.
+    static func run(_ executable: String, _ arguments: [String], timeout: TimeInterval? = nil) -> CommandResult {
         let process = Process()
         let pipe = Pipe()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
         process.standardOutput = pipe
         process.standardError = pipe
+        let timedOut = Flag()
         do {
             try process.run()
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
-            return CommandResult(status: process.terminationStatus,
-                                 output: String(decoding: data, as: UTF8.self))
         } catch {
             return CommandResult(status: 1, output: error.localizedDescription)
         }
+        if let timeout {
+            DispatchQueue.global().asyncAfter(deadline: .now() + timeout) {
+                if process.isRunning {
+                    timedOut.set()
+                    process.terminate()
+                }
+            }
+        }
+        // Read on another thread: a grandchild holding the pipe open must not
+        // keep us from returning once the process itself is gone.
+        let reader = DispatchGroup()
+        let box = DataBox()
+        reader.enter()
+        DispatchQueue.global().async {
+            box.set(pipe.fileHandleForReading.readDataToEndOfFile())
+            reader.leave()
+        }
+        process.waitUntilExit()
+        _ = reader.wait(timeout: .now() + 2)
+        let text = String(decoding: box.get(), as: UTF8.self)
+        if timedOut.isSet {
+            return CommandResult(status: 124, output: text, timedOut: true)
+        }
+        return CommandResult(status: process.terminationStatus, output: text)
     }
 
-    static func privileged(_ command: String) -> CommandResult {
+    static func privileged(_ command: String, timeout: TimeInterval? = nil) -> CommandResult {
         run("/usr/bin/osascript", [
             "-e", "on run argv",
             "-e", "do shell script (item 1 of argv) with administrator privileges",
             "-e", "end run",
             command
-        ])
-    }
-
-    static func shellWord(_ value: String) -> String {
-        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        ], timeout: timeout)
     }
 
     static func tail() -> String {
@@ -75,82 +79,149 @@ private enum Engine {
     }
 }
 
+private final class DataBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var data = Data()
+    func set(_ new: Data) { lock.lock(); data = new; lock.unlock() }
+    func get() -> Data { lock.lock(); defer { lock.unlock() }; return data }
+}
+
+/// Asks before quitting while a tunnel is (or may be) still managing the network.
+@MainActor
+private final class AppDelegate: NSObject, NSApplicationDelegate {
+    static var warning: (() -> String?)?
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let text = AppDelegate.warning?() else { return .terminateNow }
+        let alert = NSAlert()
+        alert.messageText = "지금 앱을 종료할까요?"
+        alert.informativeText = text
+        alert.addButton(withTitle: "취소")
+        alert.addButton(withTitle: "그래도 종료")
+        NSApp.activate(ignoringOtherApps: true)
+        return alert.runModal() == .alertSecondButtonReturn ? .terminateNow : .terminateCancel
+    }
+}
+
 @MainActor
 private final class TunnelModel: ObservableObject {
     @Published var state: TunnelState = .unavailable
-    @Published var busy = false
+    @Published var phase: Phase = .idle
     @Published var message: String?
     @Published var log = ""
     let executable = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/tb").path
-    private var polling = false
+    private var pollStarted: Date?
 
     private var command: String {
-        "/usr/bin/env -u TB_STATE_FILE " + Engine.shellWord(executable)
+        "/usr/bin/env -u TB_STATE_FILE " + Command.shellWord(executable)
+    }
+
+    private nonisolated static func snapshot(executable: String) -> (TunnelState, String) {
+        let result = Engine.run("/usr/bin/env", ["-u", "TB_STATE_FILE", executable, "status", "--brief"], timeout: 10)
+        return (TunnelState.parse(status: result.status, output: result.output), Engine.tail())
+    }
+
+    private func readState() async -> TunnelState {
+        let executable = executable
+        return await Task.detached { Self.snapshot(executable: executable).0 }.value
     }
 
     func refresh() {
-        guard !polling else { return }
-        polling = true
+        // A poll that never came back (should not happen: it has a timeout)
+        // must not block refreshing forever.
+        if let started = pollStarted, Date().timeIntervalSince(started) < 15 { return }
+        pollStarted = Date()
         let executable = executable
         Task {
-            let snapshot = await Task.detached {
-                let result = Engine.run("/usr/bin/env", ["-u", "TB_STATE_FILE", executable, "status", "--brief"])
-                return (result, Engine.tail())
-            }.value
-            state = snapshot.0.status == 0
-                ? TunnelState(rawValue: snapshot.0.output.trimmingCharacters(in: .whitespacesAndNewlines)) ?? .unavailable
-                : .unavailable
+            let snapshot = await Task.detached { Self.snapshot(executable: executable) }.value
+            state = snapshot.0
             log = snapshot.1
-            polling = false
+            pollStarted = nil
         }
     }
 
-    func start(wireGuard: Bool) {
-        guard state == .off && !busy else { return }
+    func start(wireGuard: Bool, portText: String) {
+        guard state == .off && phase == .idle else { return }
+        guard let port = PortInput.parse(portText) else {
+            message = PortInput.message
+            return
+        }
         guard let wifi = CWWiFiClient.shared().interface()?.interfaceName else {
             message = "Mac의 Wi-Fi 인터페이스를 찾을 수 없습니다."
             return
         }
-        let options = wireGuard ? " --takeover-default --capture-scoped --primary-service" : ""
         // The log resides under a root-controlled directory. Replace it using a new file.
-        let script = """
-        set -e
-        log=$(/usr/bin/mktemp /var/run/tetherbypass-menu.XXXXXX)
-        /usr/sbin/chown \(getuid()) "$log"
-        /bin/mv -f "$log" \(Engine.shellWord(Engine.logPath))
-        \(command) up --wait \(Engine.shellWord(wifi)) -v\(options) </dev/null >\(Engine.shellWord(Engine.logPath)) 2>&1 &
-        """
-        perform(script, starting: true)
-    }
-
-    func stopOrRecover() {
-        guard !busy else { return }
-        switch state {
-        case .waiting, .active: perform(command + " stop")
-        case .stale: perform(command + " down")
-        default: return
-        }
-    }
-
-    private func perform(_ script: String, starting: Bool = false) {
-        busy = true
+        let script = Command.startScript(
+            command: command,
+            arguments: Command.upArguments(wifi: wifi, port: port, wireGuard: wireGuard),
+            logPath: Engine.logPath,
+            uid: getuid())
+        phase = .starting
         message = nil
         Task {
-            let result = await Task.detached { Engine.privileged(script) }.value
-            if result.status != 0 {
+            let result = await Task.detached { Engine.privileged(script, timeout: 120) }.value
+            if result.timedOut {
+                message = "관리자 인증이 시간 안에 끝나지 않았습니다. 다시 시도하세요."
+            } else if result.status != 0 {
                 message = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
-            } else if starting {
-                for _ in 0..<12 {
-                    refresh()
+            } else {
+                var current = TunnelState.off
+                for _ in 0..<16 {
+                    current = await readState()
+                    state = current
+                    if current != .off { break }
                     try? await Task.sleep(for: .milliseconds(250))
-                    if state == .waiting || state == .active { break }
                 }
-                if state == .off {
+                if current == .off {
                     message = "터널을 시작하지 못했습니다. 로그를 확인하세요."
                 }
             }
+            phase = .idle
             refresh()
-            busy = false
+        }
+    }
+
+    /// Stop (waiting/active) or recover (stale). `tb stop` waits for the
+    /// process, escalates to SIGKILL and restores the network by itself; this
+    /// only adds a time limit for the whole request and re-reads the state
+    /// afterwards, so the button is never left disabled.
+    func stopOrRecover() {
+        guard phase == .idle else { return }
+        let verb: String
+        switch state {
+        case .waiting, .active: verb = " stop"
+        case .stale: verb = " down"
+        default: return
+        }
+        phase = .stopping
+        message = nil
+        let script = command + verb
+        Task {
+            let result = await Task.detached { Engine.privileged(script, timeout: 90) }.value
+            var current = await readState()
+            // The process may need a moment to disappear after the command returned.
+            for _ in 0..<10 where current != .off && current != .stale {
+                try? await Task.sleep(for: .milliseconds(500))
+                current = await readState()
+            }
+            state = current
+            let verdict = StopReport.verdict(after: current)
+            var text = StopReport.summary(result.output)
+            if result.timedOut {
+                text = "중지 요청이 90초 안에 끝나지 않았습니다."
+            } else if result.status != 0 {
+                text = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if verdict == .clean && (result.timedOut || result.status != 0) {
+                message = "터널은 꺼졌지만 정리 확인에 실패했습니다: \(text)"
+            } else if verdict == .clean {
+                message = StopReport.message(for: verdict, summary: text)
+            } else {
+                message = [text, StopReport.message(for: verdict, summary: "")].compactMap { $0 }
+                    .filter { !$0.isEmpty }.joined(separator: "\n")
+            }
+            phase = .idle
+            refresh()
         }
     }
 }
@@ -158,16 +229,20 @@ private final class TunnelModel: ObservableObject {
 @main
 @MainActor
 private struct TetherBypassApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var model: TunnelModel
     @AppStorage("wireGuard") private var wireGuard = false
+    @AppStorage("proxyPort") private var portText = String(PortInput.defaultPort)
     @Environment(\.openWindow) private var openWindow
 
     var body: some Scene {
         MenuBarExtra("TetherBypass", systemImage: model.state.icon) {
+            let portValid = PortInput.parse(portText) != nil
+            let controls = Controls.plan(state: model.state, phase: model.phase, portValid: portValid)
             VStack(alignment: .leading, spacing: 12) {
                 Label(model.state.title, systemImage: model.state.icon)
                     .font(.headline)
-                if model.busy {
+                if model.phase != .idle {
                     ProgressView().controlSize(.small)
                 }
                 if model.state == .waiting {
@@ -175,17 +250,31 @@ private struct TetherBypassApp: App {
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }
-                if model.state == .off {
-                    Toggle("WireGuard 호환 모드", isOn: $wireGuard)
-                        .disabled(model.busy)
-                    Button("시작") { model.start(wireGuard: wireGuard) }
-                        .keyboardShortcut(.defaultAction)
-                        .disabled(model.busy)
-                } else if model.state != .unavailable {
-                    Button(model.state == .stale ? "네트워크 복구" : "중지") {
-                        model.stopOrRecover()
+                if model.state == .off || model.state == .waiting || model.state == .active {
+                    HStack {
+                        Text("프록시 포트")
+                        TextField("1080", text: $portText)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 80)
+                            .disabled(!controls.portEditable)
                     }
-                    .disabled(model.busy)
+                    if !portValid {
+                        Text(PortInput.message).font(.callout).foregroundStyle(.red)
+                    } else if !controls.portEditable {
+                        Text("포트를 바꾸려면 먼저 중지하세요.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                if controls.showStart {
+                    Toggle("WireGuard 호환 모드", isOn: $wireGuard)
+                        .disabled(!controls.portEditable)
+                    Button("시작") { model.start(wireGuard: wireGuard, portText: portText) }
+                        .keyboardShortcut(.defaultAction)
+                        .disabled(!controls.startEnabled)
+                }
+                if controls.showStop {
+                    Button(controls.stopTitle) { model.stopOrRecover() }
+                        .disabled(!controls.stopEnabled)
                 }
                 if let message = model.message {
                     Text(message).font(.callout).foregroundStyle(.secondary)
@@ -198,8 +287,8 @@ private struct TetherBypassApp: App {
                         NSApp.activate(ignoringOtherApps: true)
                     }
                     Spacer()
+                    // Asks for confirmation (AppDelegate) while a tunnel is active.
                     Button("메뉴바 앱 종료") { NSApp.terminate(nil) }
-                        .disabled(model.busy || model.state == .active || model.state == .waiting)
                 }
             }
             .padding(16)
@@ -228,6 +317,7 @@ private struct TetherBypassApp: App {
     init() {
         let model = TunnelModel()
         _model = StateObject(wrappedValue: model)
+        AppDelegate.warning = { QuitAdvice.warning(state: model.state, phase: model.phase) }
         Task { @MainActor in
             while !Task.isCancelled {
                 model.refresh()

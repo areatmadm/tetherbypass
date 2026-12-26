@@ -84,6 +84,13 @@ fn sc_remove_script() -> String {
 
 pub struct MacOs;
 
+/// Number of rules left in our pf anchor (`None` when it cannot be read).
+/// Used by `tb stop` to prove that the kill switch is really gone.
+pub fn leftover_pf_rules(r: &Runner) -> Option<usize> {
+    let out = r.query(&Cmd::new(PFCTL, &["-a", PF_ANCHOR, "-sr"])).ok()?;
+    out.ok.then(|| out.stdout.lines().filter(|l| !l.trim().is_empty()).count())
+}
+
 fn can_restore_gateway(link: &str, gateway: Ipv4Addr) -> bool {
     !link.lines().any(|line| line.trim() == "status: inactive")
         && parse_ifconfig_inet(link).is_some_and(|(addr, prefix)| {
