@@ -121,6 +121,12 @@ VPN 경유 3 MB 다운로드 5.3 MB/s. 다른 VPN 앱(Tailscale·ProtonVPN 등)�
   `sudo tb down` 으로 지우거나 재부팅하면 풀립니다.
 - ZeroTier 처럼 가상 네트워크 서비스(`feth*`)를 만드는 앱이 켜져 있으면, VPN 이 TUN 대신 그쪽을
   물리 인터페이스로 고를 수 있습니다 (한 번 관찰됨, 그때는 VPN 이 TUN 을 골랐음).
+- ZeroTier(`zerotier-one`)는 UDP 9993 을 핫스팟 주소에 직접 묶어 쓰고, 피어마다 UDP 흐름(=폰의 SOCKS5 UDP ASSOCIATE)이
+  하나씩 생깁니다. 폰은 연결된 UDP 로 중계하므로 **ZeroTier 가 같은 원격 주소로 보낸 흐름의 응답만** 받습니다.
+  `tb` 를 켠 직후에는 ZeroTier 의 기존 경로(전에 배운 공인 주소·포트)가 낡아서, 새 경로를 배우는 1~2분 동안
+  `zerotier-cli info` 가 OFFLINE 이거나 피어가 `-1` 로 보일 수 있습니다. 2~3분 뒤에도 OFFLINE 이면 아래 진단을 보내 주세요.
+  WireGuard 같은 전체 터널 VPN 을 켠 상태에서는 ZeroTier 패킷(출발지 = 핫스팟 주소)이 VPN 서버에서 버려지는 것이
+  일반적인 ZeroTier+VPN 문제와 같은 원인일 수 있습니다 (코드로 추정만 했고 실기 미검증).
 - VPN 이 IPv4 전용이면 IPv6 는 VPN 을 거치지 않고 TUN → 폰 으로 바로 나갑니다 (폰 데이터인 건 같음).
 - 핫스팟 서브넷의 IPv6 주소(폰 자신)로 가는 연결도 TUN 으로 들어가 실패합니다 (예: 포트 62078). 알려진 문제.
 - WireGuard 설정에 `PersistentKeepalive = 25` 를 넣으세요. UDP 흐름은 유휴 300초 뒤 닫히고(`--udp-timeout`),
@@ -137,6 +143,11 @@ scutil --nc list ; scutil --nwi ; route -n get default ; route -n get 1.1.1.1
 ```
 
 - VPN 끈 상태: `curl -sI https://1.1.1.1`, `ping -c1 1.1.1.1`(ICMP 는 터널 불가, 실패해도 정상), `dscacheutil -q host -a name example.com`, `scutil --nwi` 의 기본 인터페이스가 TUN 이어야 합니다. 안 되면 `-v` 로그의 `VPN 상태:` 와 `PrimaryRank` 줄을 보내 주세요.
+- ZeroTier 진단 (읽기 전용): `zerotier-cli info ; zerotier-cli listpeers ; zerotier-cli -j status | grep -A8 listeningOn` —
+  `listpeers` 의 `경로;마지막송신;마지막수신(ms)` 에서 PLANET 수신이 계속 갱신되는지 봅니다.
+  sudo 로: `sudo tcpdump -ni utunN udp port 9993`(터널 쪽 송수신 모두 보여야 함), `sudo tcpdump -ni en0 udp port 9993`
+  (폰 프록시 포트 외로 나가는 패킷이 보이면 누출), `sudo pfctl -a com.apple/tb-killswitch -sr`.
+  송신만 보이고 수신이 없으면 폰 쪽 중계/NAT 문제, 수신이 보이는데 `zerotier-cli` 가 갱신되지 않으면 로컬 전달 문제입니다.
 - 끊김 시 로그: `PrimaryRank=Never 가 사라져 … (마지막 확인 N ms 전, 누적 K회)` 가 끊김 순간과 겹치는지, `UDP … 실패`, `TCP … 실패` 가 있는지.
 - tcpdump: 핸드셰이크(148 B)에 대한 응답(92 B)이 TUN 에 보이는지, 유휴 때 25초마다 keepalive(32 B)가 오가는지.
 
