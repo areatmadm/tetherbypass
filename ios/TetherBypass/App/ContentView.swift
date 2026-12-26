@@ -198,6 +198,10 @@ struct ContentView: View {
                     LabeledContent("다운로드", value: Self.bytes(controller.stats.bytesDown))
                     LabeledContent("누적 TCP 연결 / 실패",
                                    value: "\(controller.stats.tcpTotal) / \(controller.stats.tcpFailed)")
+                    if controller.stats.limitRejected > 0 || controller.stats.limitEvicted > 0 {
+                        LabeledContent("한도 도달 (거부 / 회수)",
+                                       value: "\(controller.stats.limitRejected) / \(controller.stats.limitEvicted)")
+                    }
                     if controller.isOn, let started = controller.stats.startedAt {
                         LabeledContent("시작 시각") {
                             Text(started, format: .dateTime.hour().minute().second())

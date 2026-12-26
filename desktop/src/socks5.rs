@@ -77,6 +77,20 @@ pub fn reply_text(code: u8) -> &'static str {
     }
 }
 
+/// The proxy answered a request with a non-zero REP code. Kept as a typed
+/// error so callers can tell "the proxy is overloaded" (0x01) from "the
+/// destination is unreachable" (0x03..0x05) without parsing text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplyError(pub u8);
+
+impl std::fmt::Display for ReplyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "프록시가 요청을 거부했습니다: {} (0x{:02x})", reply_text(self.0), self.0)
+    }
+}
+
+impl std::error::Error for ReplyError {}
+
 /// Address carried in a reply or UDP header.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Addr {
@@ -213,11 +227,7 @@ where
         bail!("SOCKS5 응답의 버전 바이트가 잘못되었습니다 (0x{:02x}).", head[0]);
     }
     if head[1] != 0x00 {
-        bail!(
-            "프록시가 요청을 거부했습니다: {} (0x{:02x})",
-            reply_text(head[1]),
-            head[1]
-        );
+        return Err(ReplyError(head[1]).into());
     }
     // Read the variable-length bound address.
     let mut buf = vec![head[3]];

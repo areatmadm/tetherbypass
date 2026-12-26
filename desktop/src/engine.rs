@@ -18,12 +18,13 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use ipstack::{IpStack, IpStackConfig, IpStackStream, IpStackTcpStream, IpStackUdpStream, TcpConfig, TcpOptions};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 use crate::netbind::{self, BindTo};
 use crate::socks5;
+use crate::throttle::{is_proxy_overload, Backoff, ProxyTimeout, Transition};
 
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
@@ -39,6 +40,10 @@ pub struct EngineConfig {
     pub bind: BindTo,
     /// Upper bound on concurrently proxied flows.
     pub max_sessions: usize,
+    /// Upper bound on SOCKS5 handshakes in progress at once, separately for
+    /// TCP CONNECT and for UDP ASSOCIATE (DNS has its own reserved lane), so a
+    /// burst from one client cannot saturate the phone or starve other flows.
+    pub max_handshakes: usize,
     /// When false, IPv6 flows are refused immediately instead of being sent to
     /// a proxy that is known not to reach IPv6 destinations.
     pub ipv6: bool,
@@ -53,6 +58,7 @@ impl EngineConfig {
             tcp_idle: Duration::from_secs(3600),
             bind: BindTo::none(),
             max_sessions: 4096,
+            max_handshakes: 24,
             ipv6: true,
         }
     }
@@ -66,6 +72,8 @@ pub struct Stats {
     pub tcp_failed: AtomicU64,
     pub udp_failed: AtomicU64,
     pub dropped: AtomicU64,
+    /// Flows given up while waiting for a free handshake slot.
+    pub queue_dropped: AtomicU64,
     pub bytes_up: AtomicU64,
     pub bytes_down: AtomicU64,
 }
@@ -74,12 +82,13 @@ impl Stats {
     pub fn summary(&self) -> String {
         let g = |a: &AtomicU64| a.load(Ordering::Relaxed);
         format!(
-            "TCP {}건(실패 {}), UDP {}건(실패 {}), 폐기 {}, 송신 {} B, 수신 {} B",
+            "TCP {}건(실패 {}), UDP {}건(실패 {}), 폐기 {}(대기열 초과 {}), 송신 {} B, 수신 {} B",
             g(&self.tcp_opened),
             g(&self.tcp_failed),
             g(&self.udp_opened),
             g(&self.udp_failed),
             g(&self.dropped),
+            g(&self.queue_dropped),
             g(&self.bytes_up),
             g(&self.bytes_down)
         )
@@ -88,6 +97,10 @@ impl Stats {
 
 const PROXY_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const SOCKS_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a flow may wait for a free handshake slot before it is dropped.
+const ADMISSION_TIMEOUT: Duration = Duration::from_secs(8);
+/// Handshake slots reserved for DNS (UDP port 53), independent of the others.
+const DNS_HANDSHAKES: usize = 16;
 /// IPv6 header (40) + TCP header (20): an MSS that is safe for both families.
 const TCP_OVERHEAD: u16 = 60;
 
@@ -114,6 +127,7 @@ where
     let mut stack = IpStack::new(ip_cfg, device);
     let cfg = Arc::new(cfg);
     let limit = Arc::new(Semaphore::new(cfg.max_sessions));
+    let lanes = Arc::new(Lanes::new(cfg.max_handshakes));
     let mut tasks: JoinSet<()> = JoinSet::new();
 
     loop {
@@ -135,12 +149,12 @@ where
                     log::warn!("동시 세션 한도({}) 초과: TCP {} 폐기", cfg.max_sessions, tcp.peer_addr());
                     continue;
                 };
-                let (cfg, stats) = (cfg.clone(), stats.clone());
+                let (cfg, stats, lanes) = (cfg.clone(), stats.clone(), lanes.clone());
                 tasks.spawn(async move {
                     let _permit = permit;
                     let (src, dst) = (tcp.local_addr(), tcp.peer_addr());
                     stats.tcp_opened.fetch_add(1, Ordering::Relaxed);
-                    match tcp_session(tcp, &cfg, &stats).await {
+                    match tcp_session(tcp, &cfg, &stats, &lanes).await {
                         Ok(()) => log::debug!("TCP {src} -> {dst} 종료"),
                         Err(e) => {
                             stats.tcp_failed.fetch_add(1, Ordering::Relaxed);
@@ -155,12 +169,12 @@ where
                     log::warn!("동시 세션 한도({}) 초과: UDP {} 폐기", cfg.max_sessions, udp.peer_addr());
                     continue;
                 };
-                let (cfg, stats) = (cfg.clone(), stats.clone());
+                let (cfg, stats, lanes) = (cfg.clone(), stats.clone(), lanes.clone());
                 tasks.spawn(async move {
                     let _permit = permit;
                     let (src, dst) = (udp.local_addr(), udp.peer_addr());
                     stats.udp_opened.fetch_add(1, Ordering::Relaxed);
-                    match udp_session(udp, &cfg, &stats).await {
+                    match udp_session(udp, &cfg, &stats, &lanes).await {
                         Ok(()) => log::debug!("UDP {src} -> {dst} 종료"),
                         Err(e) => {
                             stats.udp_failed.fetch_add(1, Ordering::Relaxed);
@@ -207,20 +221,106 @@ pub fn udp_idle_limit(dst: &SocketAddr, default: Duration) -> Duration {
     }
 }
 
-async fn tcp_session(mut local: IpStackTcpStream, cfg: &EngineConfig, stats: &Stats) -> Result<()> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lane {
+    Tcp,
+    Udp,
+    Dns,
+}
+
+/// Handshake admission control shared by all flows (see `EngineConfig::max_handshakes`).
+struct Lanes {
+    tcp: Semaphore,
+    udp: Semaphore,
+    dns: Semaphore,
+    backoff: Backoff,
+    admission_timeout: Duration,
+}
+
+impl Lanes {
+    fn new(max_handshakes: usize) -> Self {
+        let n = max_handshakes.max(1);
+        Self {
+            tcp: Semaphore::new(n),
+            udp: Semaphore::new(n),
+            dns: Semaphore::new(DNS_HANDSHAKES),
+            backoff: Backoff::standard(),
+            admission_timeout: ADMISSION_TIMEOUT,
+        }
+    }
+
+    /// Wait for a handshake slot, then for any active back-off pause. DNS
+    /// neither waits for nor feeds the back-off: it must keep trying, and one
+    /// answered query says nothing about a flooded phone.
+    async fn admit(&self, lane: Lane, stats: &Stats) -> Result<SemaphorePermit<'_>> {
+        let sem = match lane {
+            Lane::Tcp => &self.tcp,
+            Lane::Udp => &self.udp,
+            Lane::Dns => &self.dns,
+        };
+        let permit = match timeout(self.admission_timeout, sem.acquire()).await {
+            Ok(Ok(p)) => p,
+            _ => {
+                stats.queue_dropped.fetch_add(1, Ordering::Relaxed);
+                anyhow::bail!("프록시 접속 대기열이 가득 차 폐기 (동시 핸드셰이크 한도)");
+            }
+        };
+        if lane != Lane::Dns {
+            loop {
+                let wait = self.backoff.remaining(std::time::Instant::now());
+                if wait.is_zero() {
+                    break;
+                }
+                tokio::time::sleep(wait).await;
+            }
+        }
+        Ok(permit)
+    }
+
+    /// Feed the outcome of a handshake into the back-off.
+    fn note<T>(&self, lane: Lane, res: &Result<T>) {
+        if lane == Lane::Dns {
+            return;
+        }
+        let t = match res {
+            Err(e) if is_proxy_overload(e) => self.backoff.failure(std::time::Instant::now()),
+            // Destination-side refusals prove the proxy answers.
+            _ => self.backoff.success(),
+        };
+        match t {
+            Transition::Engaged(p) => log::warn!(
+                "폰 프록시가 연속으로 실패해(리셋/거부/시간 초과) 새 연결 시작을 {} ms 늦춥니다. 폰 앱의 로그/연결 통계에서 '한도 도달'을 확인하세요.",
+                p.as_millis()
+            ),
+            Transition::Recovered => log::info!("폰 프록시가 다시 응답해 새 연결 지연을 해제합니다"),
+            Transition::None => {}
+        }
+    }
+}
+
+async fn tcp_session(mut local: IpStackTcpStream, cfg: &EngineConfig, stats: &Stats, lanes: &Lanes) -> Result<()> {
     let dst = local.peer_addr();
     if dst.is_ipv6() && !cfg.ipv6 {
         // Dropping the stream resets the connection, so dual-stack clients
         // fall back to IPv4 at once.
         anyhow::bail!("프록시가 IPv6 대상을 지원하지 않아 거부");
     }
-    let mut remote = timeout(PROXY_CONNECT_TIMEOUT, netbind::tcp_connect(cfg.proxy, &cfg.bind))
-        .await
-        .map_err(|_| anyhow::anyhow!("프록시 {} 연결 시간 초과", cfg.proxy))?
-        .with_context(|| format!("프록시 {} 연결 실패", cfg.proxy))?;
-    timeout(SOCKS_REQUEST_TIMEOUT, socks5::connect(&mut remote, &dst))
-        .await
-        .map_err(|_| anyhow::anyhow!("SOCKS5 CONNECT 응답 시간 초과"))??;
+    let mut remote = {
+        let _slot = lanes.admit(Lane::Tcp, stats).await?;
+        let res = async {
+            let mut remote = timeout(PROXY_CONNECT_TIMEOUT, netbind::tcp_connect(cfg.proxy, &cfg.bind))
+                .await
+                .map_err(|_| anyhow::Error::new(ProxyTimeout(format!("프록시 {} 연결 시간 초과", cfg.proxy))))?
+                .with_context(|| format!("프록시 {} 연결 실패", cfg.proxy))?;
+            timeout(SOCKS_REQUEST_TIMEOUT, socks5::connect(&mut remote, &dst))
+                .await
+                .map_err(|_| anyhow::Error::new(ProxyTimeout("SOCKS5 CONNECT 응답 시간 초과".into())))??;
+            Ok(remote)
+        }
+        .await;
+        lanes.note(Lane::Tcp, &res);
+        res?
+    };
     log::debug!("TCP {} -> {dst} 연결됨", local.local_addr());
 
     let res = tokio::io::copy_bidirectional(&mut local, &mut remote).await;
@@ -238,29 +338,39 @@ async fn tcp_session(mut local: IpStackTcpStream, cfg: &EngineConfig, stats: &St
     }
 }
 
-async fn udp_session(mut local: IpStackUdpStream, cfg: &EngineConfig, stats: &Stats) -> Result<()> {
+async fn udp_session(mut local: IpStackUdpStream, cfg: &EngineConfig, stats: &Stats, lanes: &Lanes) -> Result<()> {
     let dst = local.peer_addr();
     if dst.is_ipv6() && !cfg.ipv6 {
         anyhow::bail!("프록시가 IPv6 대상을 지원하지 않아 폐기");
     }
 
     // Control connection: the association exists only while it stays open.
-    let mut ctrl = timeout(PROXY_CONNECT_TIMEOUT, netbind::tcp_connect(cfg.proxy, &cfg.bind))
-        .await
-        .map_err(|_| anyhow::anyhow!("프록시 {} 연결 시간 초과", cfg.proxy))?
-        .with_context(|| format!("프록시 {} 연결 실패", cfg.proxy))?;
-    let udp = netbind::udp_socket(cfg.proxy, &cfg.bind)
-        .await
-        .context("UDP 소켓 생성 실패")?;
-    // Tell the proxy the exact address our datagrams will come from, so a
-    // server that shares one UDP port between associations can tell them apart.
-    let client_udp = SocketAddr::new(ctrl.local_addr()?.ip(), udp.local_addr()?.port());
-    let (relay, _) = timeout(SOCKS_REQUEST_TIMEOUT, async {
-        socks5::handshake(&mut ctrl).await?;
-        socks5::udp_associate(&mut ctrl, &client_udp, cfg.proxy).await
-    })
-    .await
-    .map_err(|_| anyhow::anyhow!("SOCKS5 UDP ASSOCIATE 응답 시간 초과"))??;
+    let lane = if dst.port() == 53 { Lane::Dns } else { Lane::Udp };
+    let (mut ctrl, udp, relay) = {
+        let _slot = lanes.admit(lane, stats).await?;
+        let res = async {
+            let mut ctrl = timeout(PROXY_CONNECT_TIMEOUT, netbind::tcp_connect(cfg.proxy, &cfg.bind))
+                .await
+                .map_err(|_| anyhow::Error::new(ProxyTimeout(format!("프록시 {} 연결 시간 초과", cfg.proxy))))?
+                .with_context(|| format!("프록시 {} 연결 실패", cfg.proxy))?;
+            let udp = netbind::udp_socket(cfg.proxy, &cfg.bind)
+                .await
+                .context("UDP 소켓 생성 실패")?;
+            // Tell the proxy the exact address our datagrams will come from, so a
+            // server that shares one UDP port between associations can tell them apart.
+            let client_udp = SocketAddr::new(ctrl.local_addr()?.ip(), udp.local_addr()?.port());
+            let (relay, _) = timeout(SOCKS_REQUEST_TIMEOUT, async {
+                socks5::handshake(&mut ctrl).await?;
+                socks5::udp_associate(&mut ctrl, &client_udp, cfg.proxy).await
+            })
+            .await
+            .map_err(|_| anyhow::Error::new(ProxyTimeout("SOCKS5 UDP ASSOCIATE 응답 시간 초과".into())))??;
+            Ok((ctrl, udp, relay))
+        }
+        .await;
+        lanes.note(lane, &res);
+        res?
+    };
     udp.connect(relay)
         .await
         .with_context(|| format!("UDP 릴레이 {relay} 로 연결 실패"))?;
@@ -331,6 +441,49 @@ async fn udp_session(mut local: IpStackUdpStream, cfg: &EngineConfig, stats: &St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn overload() -> Result<()> {
+        Err(anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::ConnectionReset)).context("SOCKS5 인사 응답을 받지 못했습니다"))
+    }
+
+    #[tokio::test]
+    async fn handshake_slots_are_bounded_and_dns_has_its_own_lane() {
+        let stats = Stats::default();
+        let mut lanes = Lanes::new(2);
+        lanes.admission_timeout = Duration::from_millis(100);
+        let a = lanes.admit(Lane::Udp, &stats).await.unwrap();
+        let _b = lanes.admit(Lane::Udp, &stats).await.unwrap();
+        // the third UDP handshake finds no slot and is dropped after the wait
+        assert!(lanes.admit(Lane::Udp, &stats).await.is_err());
+        assert_eq!(stats.queue_dropped.load(Ordering::Relaxed), 1);
+        // TCP and DNS are not affected by a UDP flood
+        let _t = lanes.admit(Lane::Tcp, &stats).await.unwrap();
+        let _d = lanes.admit(Lane::Dns, &stats).await.unwrap();
+        // a finished handshake frees its slot
+        drop(a);
+        assert!(lanes.admit(Lane::Udp, &stats).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn consecutive_proxy_failures_pause_new_handshakes_but_not_dns() {
+        let stats = Stats::default();
+        let lanes = Lanes::new(4);
+        for _ in 0..2 {
+            lanes.note(Lane::Tcp, &overload());
+        }
+        assert!(lanes.backoff.remaining(std::time::Instant::now()).is_zero());
+        lanes.note(Lane::Tcp, &overload());
+        assert!(!lanes.backoff.remaining(std::time::Instant::now()).is_zero());
+        // DNS neither waits nor resets the streak
+        let t = std::time::Instant::now();
+        let _p = lanes.admit(Lane::Dns, &stats).await.unwrap();
+        assert!(t.elapsed() < Duration::from_millis(100));
+        lanes.note(Lane::Dns, &Ok::<(), anyhow::Error>(()));
+        assert!(!lanes.backoff.remaining(std::time::Instant::now()).is_zero());
+        // a destination-side refusal shows the proxy answers: pause ends
+        lanes.note(Lane::Tcp, &Err::<(), _>(anyhow::Error::new(socks5::ReplyError(0x05))));
+        assert!(lanes.backoff.remaining(std::time::Instant::now()).is_zero());
+    }
 
     #[test]
     fn udp_idle_limit_shortens_only_dns() {

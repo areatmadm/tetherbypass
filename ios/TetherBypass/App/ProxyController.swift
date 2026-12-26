@@ -189,7 +189,7 @@ final class ProxyController: ObservableObject {
                 last = s
                 print("[TetherBypass] STATS tcpActive=\(s.tcpActive) tcpTotal=\(s.tcpTotal) tcpFailed=\(s.tcpFailed) " +
                       "udpAssoc=\(s.udpAssociations) udpFlows=\(s.udpOutboundFlows) udpUp=\(s.udpDatagramsUp) " +
-                      "udpDown=\(s.udpDatagramsDown) udpDropped=\(s.udpDropped) bytesUp=\(s.bytesUp) bytesDown=\(s.bytesDown)")
+                      "udpDown=\(s.udpDatagramsDown) udpDropped=\(s.udpDropped) limitRejected=\(s.limitRejected) limitEvicted=\(s.limitEvicted) bytesUp=\(s.bytesUp) bytesDown=\(s.bytesDown)")
             }
         }
         RunLoop.main.add(timer, forMode: .common)
