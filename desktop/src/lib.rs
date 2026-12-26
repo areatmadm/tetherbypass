@@ -2,6 +2,7 @@
 //! tethered phone, using a TUN device as the system default route.
 
 pub mod engine;
+pub mod guictl;
 pub mod logger;
 pub mod netbind;
 pub mod probe;

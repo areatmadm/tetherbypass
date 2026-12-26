@@ -31,13 +31,30 @@ enum Command {
     Wait {
         #[arg(long, hide = true)]
         elevated: bool,
+        /// 프록시 TCP 포트 (폰 앱에 표시된 값)
+        #[arg(long, default_value_t = tb::guictl::DEFAULT_PORT, value_parser = tb::guictl::parse_port)]
+        port: u16,
     },
     #[cfg(windows)]
     #[command(hide = true)]
-    GuiStart,
+    GuiStart {
+        #[arg(long, value_parser = tb::guictl::parse_port)]
+        port: Option<u16>,
+    },
     #[cfg(windows)]
     #[command(hide = true)]
-    GuiWorker,
+    GuiWorker {
+        #[arg(long, default_value_t = tb::guictl::DEFAULT_PORT, value_parser = tb::guictl::parse_port)]
+        port: u16,
+    },
+    /// GUI 의 '복구' 단계: 남은 tb 를 종료하고 `tb down` 과 같은 복구 수행 (관리자 권한)
+    #[cfg(windows)]
+    #[command(hide = true)]
+    GuiRecover,
+    /// GUI 의 정리 확인: 상태 파일, 방화벽 규칙, 터널 경로가 남았는지 점검
+    #[cfg(windows)]
+    #[command(hide = true)]
+    GuiVerify,
      /// 터널을 올리고 연결 해제 또는 Ctrl-C 까지 실행 (sudo / 관리자 권한 필요)
     Up {
         /// [macOS] 지정한 인터페이스에 방화벽을 먼저 적용하고 핫스팟 대기 (예: en0)
@@ -123,37 +140,55 @@ fn runtime() -> anyhow::Result<tokio::runtime::Runtime> {
 
 fn run(cli: Cli) -> anyhow::Result<()> {
     #[cfg(windows)]
-    let wait_wifi = matches!(cli.command, Command::Wait { .. } | Command::GuiWorker);
+    let wait_wifi = matches!(cli.command, Command::Wait { .. } | Command::GuiWorker { .. });
     #[cfg(not(windows))]
     let wait_wifi = false;
+    #[cfg(windows)]
+    let wait_port = match &cli.command {
+        Command::Wait { port, .. } | Command::GuiWorker { port } => *port,
+        _ => tb::guictl::DEFAULT_PORT,
+    };
+    #[cfg(not(windows))]
+    let wait_port = tb::guictl::DEFAULT_PORT;
 
     #[cfg(windows)]
-    if matches!(cli.command, Command::GuiStart) {
-        return gui::launch(true);
+    if let Command::GuiStart { port } = &cli.command {
+        return gui::launch(true, *port);
     }
     #[cfg(windows)]
-    let stop = matches!(cli.command, Command::GuiWorker).then(gui::stop_on_stdin_close).transpose()?;
+    if matches!(cli.command, Command::GuiRecover) {
+        return gui::recover();
+    }
+    #[cfg(windows)]
+    if matches!(cli.command, Command::GuiVerify) {
+        return gui::verify();
+    }
+    #[cfg(windows)]
+    let stop = matches!(cli.command, Command::GuiWorker { .. }).then(gui::stop_on_stdin_close).transpose()?;
     #[cfg(not(windows))]
     let stop: Option<std::sync::Arc<tokio::sync::Notify>> = None;
 
     #[cfg(windows)]
-    if let Command::Wait { elevated: false } = cli.command {
+    if let Command::Wait { elevated: false, port } = &cli.command {
         use tb::sys::Platform;
         if !tb::sys::windows::Windows.is_admin() {
+            // `port` is a validated u16, so formatting it into the script is safe.
+            let script = format!(
+                "Start-Process -FilePath $env:TB_EXE -ArgumentList 'wait','--elevated','--port','{port}' -Verb RunAs -ErrorAction Stop"
+            );
             let status = std::process::Command::new("powershell")
                 .env("TB_EXE", std::env::current_exe()?)
-                .args(["-NoProfile", "-Command",
-                    "Start-Process -FilePath $env:TB_EXE -ArgumentList 'wait','--elevated' -Verb RunAs -ErrorAction Stop"])
+                .args(["-NoProfile", "-Command", &script])
                 .status()?;
             anyhow::ensure!(status.success(), "관리자 권한으로 시작하지 못했습니다.");
             return Ok(());
         }
     }
     // Reuse the CLI defaults for a bare launch.
-    let command = if wait_wifi { Cli::parse_from(["tb", "up"]).command } else { cli.command };
+    let command = if wait_wifi { Cli::parse_from(tb::guictl::up_args(wait_port)).command } else { cli.command };
     match command {
         #[cfg(windows)]
-        Command::Wait { .. } | Command::GuiStart | Command::GuiWorker => unreachable!(),
+        Command::Wait { .. } | Command::GuiStart { .. } | Command::GuiWorker { .. } | Command::GuiRecover | Command::GuiVerify => unreachable!(),
         Command::Up {
             wait,
             phone,
@@ -211,7 +246,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
 fn main() -> ExitCode {
     #[cfg(windows)]
     if std::env::args_os().len() == 1 {
-        return exit_result(gui::launch(false));
+        return exit_result(gui::launch(false, None));
     }
     exit_result(run(Cli::parse()))
 }
