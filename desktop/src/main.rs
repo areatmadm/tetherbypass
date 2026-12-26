@@ -51,6 +51,10 @@ enum Command {
     #[cfg(windows)]
     #[command(hide = true)]
     GuiRecover,
+    /// GUI 의 정리 확인: 상태 파일, 방화벽 규칙, 터널 경로가 남았는지 점검
+    #[cfg(windows)]
+    #[command(hide = true)]
+    GuiVerify,
      /// 터널을 올리고 연결 해제 또는 Ctrl-C 까지 실행 (sudo / 관리자 권한 필요)
     Up {
         /// [macOS] 지정한 인터페이스에 방화벽을 먼저 적용하고 핫스팟 대기 (예: en0)
@@ -156,6 +160,10 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         return gui::recover();
     }
     #[cfg(windows)]
+    if matches!(cli.command, Command::GuiVerify) {
+        return gui::verify();
+    }
+    #[cfg(windows)]
     let stop = matches!(cli.command, Command::GuiWorker { .. }).then(gui::stop_on_stdin_close).transpose()?;
     #[cfg(not(windows))]
     let stop: Option<std::sync::Arc<tokio::sync::Notify>> = None;
@@ -180,7 +188,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
     let command = if wait_wifi { Cli::parse_from(tb::guictl::up_args(wait_port)).command } else { cli.command };
     match command {
         #[cfg(windows)]
-        Command::Wait { .. } | Command::GuiStart { .. } | Command::GuiWorker { .. } | Command::GuiRecover => unreachable!(),
+        Command::Wait { .. } | Command::GuiStart { .. } | Command::GuiWorker { .. } | Command::GuiRecover | Command::GuiVerify => unreachable!(),
         Command::Up {
             wait,
             phone,

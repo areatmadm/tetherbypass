@@ -101,3 +101,49 @@ pub fn recover() -> Result<()> {
     }
     tb::tunnel::down(false, force, 0)
 }
+
+/// `tb gui-verify`: after a stop, report what is still left of the tunnel.
+/// Exit status 0 only when nothing is left.
+pub fn verify() -> Result<()> {
+    use tb::state::State;
+    use tb::sys::{self, windows::{FW_RULE, TUN_NAME}, Platform};
+
+    let plat = sys::platform();
+    // An unreadable state file counts as "present".
+    let state_file = !matches!(State::load(&plat.state_path()), Ok(None));
+    let firewall_rule = match Command::new("netsh")
+        .args(["advfirewall", "firewall", "show", "rule", &format!("name={FW_RULE}")])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+    {
+        Ok(status) => status.success(),
+        Err(e) => {
+            eprintln!("경고: 방화벽 규칙을 확인하지 못했습니다: {e}");
+            false
+        }
+    };
+    let routes = Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command",
+            &format!("@(Get-NetRoute -InterfaceAlias '{TUN_NAME}' -ErrorAction SilentlyContinue).Count")])
+        .output();
+    let tun_routes = match routes {
+        Ok(out) => String::from_utf8_lossy(&out.stdout).trim().parse::<usize>().unwrap_or_else(|_| {
+            eprintln!("경고: 터널 경로를 확인하지 못했습니다.");
+            0
+        }),
+        Err(e) => {
+            eprintln!("경고: 터널 경로를 확인하지 못했습니다: {e}");
+            0
+        }
+    };
+    let left = tb::guictl::leftovers(state_file, firewall_rule, tun_routes);
+    if left.is_empty() {
+        println!("확인 완료: 남은 설정이 없습니다.");
+        return Ok(());
+    }
+    for item in &left {
+        println!("남은 항목: {item}");
+    }
+    anyhow::bail!("정리되지 않은 항목이 {}건 있습니다.", left.len())
+}

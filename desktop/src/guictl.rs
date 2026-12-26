@@ -25,6 +25,27 @@ pub fn up_args(port: u16) -> Vec<String> {
     vec!["tb".into(), "up".into(), "--port".into(), port.to_string()]
 }
 
+/// Shown by the GUI while the hotspot link is up but the proxy probe keeps
+/// failing (wrong port, phone app not started, ...).
+pub fn proxy_unreachable_message(port: u16) -> String {
+    format!("핫스팟에는 연결됐지만 폰 앱 프록시(포트 {port})에 연결되지 않습니다. 폰 앱의 포트와 같은지 확인하세요.")
+}
+
+/// Things `tb gui-verify` reports after a stop. Empty = clean.
+pub fn leftovers(state_file: bool, firewall_rule: bool, tun_routes: usize) -> Vec<String> {
+    let mut left = Vec::new();
+    if state_file {
+        left.push("상태 파일(tb.state)이 남아 있습니다".to_string());
+    }
+    if firewall_rule {
+        left.push("방화벽 규칙 tb-killswitch 가 남아 있습니다".to_string());
+    }
+    if tun_routes > 0 {
+        left.push(format!("터널 어댑터(tb0)의 경로 {tun_routes}개가 남아 있습니다"));
+    }
+    left
+}
+
 /// What `tb gui-recover` has to do, given what it found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecoveryPlan {
@@ -83,6 +104,14 @@ mod tests {
     fn worker_args_carry_the_port_as_its_own_argument() {
         assert_eq!(up_args(1080), ["tb", "up", "--port", "1080"]);
         assert_eq!(up_args(65535).last().unwrap(), "65535");
+    }
+
+    #[test]
+    fn messages_and_leftovers() {
+        assert!(proxy_unreachable_message(2080).contains("포트 2080"));
+        assert!(leftovers(false, false, 0).is_empty());
+        assert_eq!(leftovers(true, true, 2).len(), 3);
+        assert!(leftovers(false, false, 3)[0].contains('3'));
     }
 
     #[test]

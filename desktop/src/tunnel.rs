@@ -261,12 +261,14 @@ impl Shutdown {
 #[cfg(windows)]
 async fn wait_wifi(o: &UpOpts) -> Result<Option<(NetInfo, bool)>> {
     let mut saw_hotspot = false;
+    let mut last_hint: Option<std::time::Instant> = None;
     loop {
         let candidates = tokio::task::spawn_blocking(sys::windows::wifi_candidates).await??;
         if saw_hotspot && candidates.is_empty() {
             println!("Wi-Fi 연결이 끊겨 대기를 종료합니다.");
             return Ok(None);
         }
+        let link_up = !candidates.is_empty();
         for net in candidates {
             saw_hotspot = true;
             let proxy = SocketAddr::new(net.gateway.into(), o.port);
@@ -275,6 +277,11 @@ async fn wait_wifi(o: &UpOpts) -> Result<Option<(NetInfo, bool)>> {
             if let Ok(report) = probe::run(&opts).await {
                 return Ok(Some((net, report.ipv6.unwrap_or(true))));
             }
+        }
+        // The link is up but no probe passed: tell the GUI why nothing happens.
+        if link_up && last_hint.map_or(true, |t| t.elapsed() >= Duration::from_secs(10)) {
+            println!("{}", crate::guictl::proxy_unreachable_message(o.port));
+            last_hint = Some(std::time::Instant::now());
         }
         tokio::time::sleep(Duration::from_millis(750)).await;
     }
