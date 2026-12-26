@@ -84,9 +84,15 @@ fn parse_sc_service_ids(list: &str) -> Vec<String> {
 fn parse_nc_vpn_active(list: &str) -> bool {
     list.lines().any(|l| {
         let l = l.trim_start_matches(['*', ' ', '\t']);
-        ["(Connected)", "(Connecting)", "(Reasserting)"].iter().any(|s| l.starts_with(s))
+        let active = ["(Connected)", "(Connecting)", "(Reasserting)"].iter().any(|s| l.starts_with(s));
+        active && !NC_IGNORED.iter().any(|id| l.contains(id))
     })
 }
+
+/// Overlay VPNs that are usually connected all the time and do not replace
+/// the default route (so they never bind an outer socket the way a full
+/// tunnel does). Counting them would keep PrimaryRank=Never on permanently.
+const NC_IGNORED: &[&str] = &["[VPN:io.tailscale.", "[VPN:com.zerotier."];
 
 /// Whether PrimaryRank=Never should be present on the hotspot service.
 fn want_rank_never(always: bool, vpn_active: bool) -> bool {
@@ -1136,6 +1142,9 @@ mod tests {
         assert!(parse_nc_vpn_active("Available network connection services in the current set (1)\n* (Connected)      ABC VPN (x) \"a\"  [VPN:y]\n"));
         assert!(parse_nc_vpn_active("* (Connecting)     ABC VPN (x) \"a\"\n"));
         assert!(!parse_nc_vpn_active(""));
+        // Always-on overlay VPNs must not count as an active full tunnel.
+        assert!(!parse_nc_vpn_active("* (Connected)      ABC VPN (io.tailscale.ipn.macsys) \"Tailscale\"   [VPN:io.tailscale.ipn.macsys]\n* (Disconnected)   DEF VPN (com.wireguard.macos) \"x\"   [VPN:com.wireguard.macos]\n"));
+        assert!(parse_nc_vpn_active("* (Connected)      ABC VPN (io.tailscale.ipn.macsys) \"Tailscale\"   [VPN:io.tailscale.ipn.macsys]\n* (Connecting)     DEF VPN (com.wireguard.macos) \"x\"   [VPN:com.wireguard.macos]\n"));
     }
 
     #[test]
