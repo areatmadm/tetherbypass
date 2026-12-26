@@ -49,7 +49,7 @@ impl EngineConfig {
         Self {
             proxy,
             mtu: 1500,
-            udp_timeout: Duration::from_secs(60),
+            udp_timeout: Duration::from_secs(300),
             tcp_idle: Duration::from_secs(3600),
             bind: BindTo::none(),
             max_sessions: 4096,
@@ -194,6 +194,19 @@ fn unproxyable(dst: &SocketAddr) -> bool {
     }
 }
 
+/// Idle limit of one UDP flow. DNS queries use a fresh source port each time,
+/// so keeping their associations for minutes would only exhaust the session
+/// limit; everything else (WireGuard, QUIC, games) gets the configured value,
+/// which must stay well above WireGuard's 25 s keepalive / 2 min rekey cadence.
+pub fn udp_idle_limit(dst: &SocketAddr, default: Duration) -> Duration {
+    const DNS_IDLE: Duration = Duration::from_secs(15);
+    if dst.port() == 53 {
+        default.min(DNS_IDLE)
+    } else {
+        default
+    }
+}
+
 async fn tcp_session(mut local: IpStackTcpStream, cfg: &EngineConfig, stats: &Stats) -> Result<()> {
     let dst = local.peer_addr();
     if dst.is_ipv6() && !cfg.ipv6 {
@@ -253,6 +266,10 @@ async fn udp_session(mut local: IpStackUdpStream, cfg: &EngineConfig, stats: &St
         .with_context(|| format!("UDP 릴레이 {relay} 로 연결 실패"))?;
     log::debug!("UDP {} -> {dst} 릴레이 {relay}", local.local_addr());
 
+    // Per-flow idle limit. The stack's own timer (cfg.udp_timeout) also applies;
+    // this one only shortens it for short-lived request/response traffic.
+    let idle = udp_idle_limit(&dst, cfg.udp_timeout);
+    let mut last_activity = tokio::time::Instant::now();
     let max_payload = cfg.mtu as usize;
     let mut from_local = vec![0u8; 65535];
     let mut from_relay = vec![0u8; 65535];
@@ -261,7 +278,9 @@ async fn udp_session(mut local: IpStackUdpStream, cfg: &EngineConfig, stats: &St
 
     loop {
         tokio::select! {
+            () = tokio::time::sleep_until(last_activity + idle) => break,
             r = local.read(&mut from_local) => {
+                last_activity = tokio::time::Instant::now();
                 let n = match r {
                     Ok(0) => break,
                     Ok(n) => n,
@@ -277,6 +296,7 @@ async fn udp_session(mut local: IpStackUdpStream, cfg: &EngineConfig, stats: &St
             }
             r = udp.recv(&mut from_relay) => {
                 let n = r.context("UDP 릴레이에서 수신 실패")?;
+                last_activity = tokio::time::Instant::now();
                 let (src, payload) = match socks5::decode_udp_packet(&from_relay[..n]) {
                     Ok(v) => v,
                     Err(e) => {
@@ -306,4 +326,18 @@ async fn udp_session(mut local: IpStackUdpStream, cfg: &EngineConfig, stats: &St
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn udp_idle_limit_shortens_only_dns() {
+        let d = Duration::from_secs(300);
+        assert_eq!(udp_idle_limit(&"1.1.1.1:53".parse().unwrap(), d), Duration::from_secs(15));
+        assert_eq!(udp_idle_limit(&"1.2.3.4:51820".parse().unwrap(), d), d);
+        let short = Duration::from_secs(5);
+        assert_eq!(udp_idle_limit(&"1.1.1.1:53".parse().unwrap(), short), short);
+    }
 }

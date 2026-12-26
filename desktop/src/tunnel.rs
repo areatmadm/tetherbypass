@@ -23,6 +23,7 @@ pub struct UpOpts {
     pub capture_scoped: bool,
     pub takeover_default: bool,
     pub primary_service: bool,
+    pub primary_always: bool,
     pub mtu: u16,
     pub udp_timeout: u64,
     pub dry_run: bool,
@@ -465,6 +466,7 @@ pub async fn up_with_stop(o: UpOpts, stop: Option<&tokio::sync::Notify>) -> Resu
         capture_scoped: o.capture_scoped && o.killswitch,
         takeover_default: o.takeover_default,
         primary_service: o.primary_service,
+        primary_always: o.primary_always,
     };
     if o.capture_scoped && !o.killswitch {
         eprintln!("  참고: --capture-scoped 는 킬 스위치(pf)의 일부라 --no-killswitch 와 함께 쓰면 무시됩니다.");
@@ -505,27 +507,40 @@ pub async fn up_with_stop(o: UpOpts, stop: Option<&tokio::sync::Notify>) -> Resu
         let lost = disconnected.clone();
         let stop = maint_stop.clone();
         tokio::spawn(async move {
-            let mut iv = tokio::time::interval(Duration::from_secs(2));
+            // Fast tick so a vanished PrimaryRank key is restored within
+            // ~0.5 s; the (more expensive) link check keeps its 2 s cadence.
+            let mut iv = tokio::time::interval(Duration::from_millis(500));
             iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut misses = 0;
+            let mut ticks: u32 = 0;
+            let mut errs: u32 = 0;
             loop {
                 tokio::select! {
                     _ = iv.tick() => {}
                     _ = stop.notified() => break,
                 }
                 let c = maint_ctx.clone();
+                let check_link = ticks % 4 == 0;
+                ticks = ticks.wrapping_add(1);
                 let res = tokio::task::spawn_blocking(move || {
                     let platform = sys::platform();
                     let runner = Runner::new(false, false);
-                    if !platform.connected(&runner, &c.net)? {
+                    if check_link && !platform.connected(&runner, &c.net)? {
                         return Ok(false);
                     }
+                    // A failed maintain call is logged by the caller and the
+                    // loop keeps running; it must never end the maintenance.
                     platform.maintain(&runner, &c)?;
                     Ok::<bool, anyhow::Error>(true)
                 })
                 .await;
                 match res {
-                    Ok(Ok(true)) => misses = 0,
+                    Ok(Ok(true)) => {
+                        errs = 0;
+                        if check_link {
+                            misses = 0;
+                        }
+                    }
                     Ok(Ok(false)) => {
                         misses += 1;
                         if misses >= 2 {
@@ -533,7 +548,13 @@ pub async fn up_with_stop(o: UpOpts, stop: Option<&tokio::sync::Notify>) -> Resu
                             break;
                         }
                     }
-                    Ok(Err(e)) => log::warn!("설정 유지 점검 실패: {e:#}"),
+                    Ok(Err(e)) => {
+                        errs += 1;
+                        // First failure and then every ~10 s, not every tick.
+                        if errs == 1 || errs % 20 == 0 {
+                            log::warn!("설정 유지 점검 실패 ({errs}회째): {e:#}");
+                        }
+                    }
                     Err(e) => log::warn!("연결 감시 실패: {e}"),
 
                 }

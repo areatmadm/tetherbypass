@@ -59,7 +59,7 @@ tb status
 | `--takeover-default` | [실험, macOS] IPv4 default 경로 자체를 TUN 으로 교체 (IPv4 반쪽 경로는 만들지 않음) |
 | `--primary-service` | [실험, macOS] TUN 을 네트워크 서비스로 등록하고 핫스팟 서비스를 `PrimaryRank=Never` 로 (VPN 중첩용) |
 | `--mtu <n>` | TUN MTU (기본 1500) |
-| `--udp-timeout <초>` | UDP 흐름 유휴 종료 (기본 60) |
+| `--udp-timeout <초>` | UDP 흐름 유휴 종료 (기본 300; DNS(53) 흐름은 15초) |
 | `-v` / `-vv` / `-vvv` | 명령 / 흐름 / 패킷 수준 로그 |
 
 ## macOS 메뉴바 앱
@@ -107,7 +107,9 @@ VPN 경유 3 MB 다운로드 5.3 MB/s. 다른 VPN 앱(Tailscale·ProtonVPN 등)�
   WireGuard 핸드셰이크 응답을 버립니다 (tcpdump 로 확인: 148 B 요청과 92 B 응답이 TUN 에 다 보이는데 5초마다 재시도).
 - `--primary-service`: TUN 을 서비스로 등록하고 핫스팟 서비스를 기본 후보에서 빼면, VPN 이 처음부터
   바깥 소켓을 TUN 에 묶어 응답도 TUN 으로 받습니다. macOS 가 이 `PrimaryRank` 값을 실행 중에 지우는 일이
-  있어(원인 미상) `tb` 가 2초마다 확인해 다시 겁니다 (`-v` 로그에 `[정보] … 다시 설정합니다`).
+  있어(원인 미상) `tb` 가 0.5초마다 확인해 다시 겁니다 (`-v` 로그에 `[정보] … 다시 설정합니다 (마지막 확인 N ms 전, 누적 K회)`).
+  이 값은 **VPN 이 연결 중/연결됨일 때만** 걸고(`scutil --nc list` 로 판단), VPN 을 끄면 자동으로 지웁니다.
+  예전에는 항상 걸어 두어 VPN 이 꺼진 상태에서 인터넷이 전부 안 되는 문제가 있었습니다. 예전처럼 항상 걸려면 `--primary-always`.
 
 주의
 
@@ -117,7 +119,22 @@ VPN 경유 3 MB 다운로드 5.3 MB/s. 다른 VPN 앱(Tailscale·ProtonVPN 등)�
   물리 인터페이스로 고를 수 있습니다 (한 번 관찰됨, 그때는 VPN 이 TUN 을 골랐음).
 - VPN 이 IPv4 전용이면 IPv6 는 VPN 을 거치지 않고 TUN → 폰 으로 바로 나갑니다 (폰 데이터인 건 같음).
 - 핫스팟 서브넷의 IPv6 주소(폰 자신)로 가는 연결도 TUN 으로 들어가 실패합니다 (예: 포트 62078). 알려진 문제.
-- WireGuard 는 `PersistentKeepalive = 25` 를 권장합니다 (UDP 흐름이 60초 유휴 시 닫힘).
+- WireGuard 설정에 `PersistentKeepalive = 25` 를 넣으세요. UDP 흐름은 유휴 300초 뒤 닫히고(`--udp-timeout`),
+  닫힌 뒤 서버가 먼저 보내는 패킷은 버려집니다. keepalive 가 있으면 흐름이 계속 유지됩니다.
+- 핫스팟 서브넷의 IPv6 주소(폰 자신)는 이제 pf 에서 en0 직통으로 통과시킵니다 (위 '알려진 문제' 수정 시도, 실기 미검증).
+
+### 끊김/먹통 진단 (sudo 필요, 직접 실행)
+
+```sh
+sudo tb up --wait en0 --port 11080 -v --takeover-default --capture-scoped --primary-service   # 터미널 A
+sudo tcpdump -ni utunN udp port 51820        # 터미널 B (utunN 은 tb 가 출력한 TUN 이름)
+scutil <<< "show State:/Network/Service/$(scutil <<< 'list State:/Network/Service/[^/]+/IPv4' | grep -o '[0-9A-F-]\{36\}' | head -1)"   # PrimaryRank 확인(서비스 ID 는 networksetup 순서로 확인)
+scutil --nc list ; scutil --nwi ; route -n get default ; route -n get 1.1.1.1
+```
+
+- VPN 끈 상태: `curl -sI https://1.1.1.1`, `ping -c1 1.1.1.1`(ICMP 는 터널 불가, 실패해도 정상), `dscacheutil -q host -a name example.com`, `scutil --nwi` 의 기본 인터페이스가 TUN 이어야 합니다. 안 되면 `-v` 로그의 `VPN 상태:` 와 `PrimaryRank` 줄을 보내 주세요.
+- 끊김 시 로그: `PrimaryRank=Never 가 사라져 … (마지막 확인 N ms 전, 누적 K회)` 가 끊김 순간과 겹치는지, `UDP … 실패`, `TCP … 실패` 가 있는지.
+- tcpdump: 핸드셰이크(148 B)에 대한 응답(92 B)이 TUN 에 보이는지, 유휴 때 25초마다 keepalive(32 B)가 오가는지.
 
 ## 테스트용 SOCKS5 서버
 

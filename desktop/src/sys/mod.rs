@@ -256,6 +256,9 @@ pub struct UpCtx {
     pub takeover_default: bool,
     /// macOS: publish the TUN as the primary network service in SCDynamicStore.
     pub primary_service: bool,
+    /// macOS: keep PrimaryRank=Never on the hotspot service even while no VPN
+    /// is connecting/connected (default: only while a VPN is active).
+    pub primary_always: bool,
 }
 
 /// Records undo operations and keeps the on-disk state file current.
