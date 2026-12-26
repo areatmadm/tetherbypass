@@ -78,6 +78,58 @@ fn parse_sc_service_ids(list: &str) -> Vec<String> {
         .collect()
 }
 
+/// True when `scutil --nc list` shows a VPN that is connecting or connected.
+/// Only these need the hotspot service out of the primary candidates; with no
+/// VPN the tunnel service must stay usable as the normal primary service.
+fn parse_nc_vpn_active(list: &str) -> bool {
+    list.lines().any(|l| {
+        let l = l.trim_start_matches(['*', ' ', '\t']);
+        ["(Connected)", "(Connecting)", "(Reasserting)"].iter().any(|s| l.starts_with(s))
+    })
+}
+
+/// Whether PrimaryRank=Never should be present on the hotspot service.
+fn want_rank_never(always: bool, vpn_active: bool) -> bool {
+    always || vpn_active
+}
+
+/// What `scutil show State:/Network/Service/<id>` says about our PrimaryRank key.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum RankKey {
+    Never,
+    Absent,
+    /// Someone else's key; never touched.
+    Foreign,
+}
+
+fn parse_rank_key(show: &str) -> RankKey {
+    if show.contains("PrimaryRank : Never") {
+        RankKey::Never
+    } else if show.contains("No such key") {
+        RankKey::Absent
+    } else {
+        RankKey::Foreign
+    }
+}
+
+/// Maintenance bookkeeping that must survive between `maintain` calls
+/// (the platform object is recreated for every call).
+#[derive(Default)]
+struct MaintState {
+    service_id: Option<String>,
+    /// Last time we saw the key present or wrote it.
+    rank_ok_at: Option<std::time::Instant>,
+    vpn_active: Option<bool>,
+    removed_count: u32,
+}
+
+static MAINT: std::sync::Mutex<MaintState> = std::sync::Mutex::new(MaintState {
+    service_id: None,
+    rank_ok_at: None,
+    vpn_active: None,
+    removed_count: 0,
+});
+
 fn sc_remove_script() -> String {
     format!("remove {SC_SERVICE}/IPv4\nremove {SC_SERVICE}/DNS\nquit\n")
 }
@@ -282,6 +334,10 @@ pub fn pf_rules(p: &PfParams) -> String {
     ));
     line(format!("pass out quick on {i} inet6 from any to fe80::/10"));
     line(format!("pass out quick on {i} inet6 from any to ff02::/16"));
+    // The hotspot's own IPv6 prefix stays on-link too (the phone itself is in
+    // it). Without this, capture-scoped diverted those packets into the TUN,
+    // where the phone's SOCKS server cannot connect to itself (error 0x01).
+    line(format!("pass out quick on {i} inet6 from any to ({i}:network)"));
 
     if p.capture_scoped {
         line("# EXPERIMENTAL: divert interface-scoped traffic into the TUN instead of blocking it".to_string());
@@ -329,6 +385,12 @@ impl MacOs {
             }
         }
         Ok(None)
+    }
+
+    /// Is a NetworkExtension/system VPN connecting or connected?
+    fn vpn_active(&self, r: &Runner) -> Result<bool> {
+        let out = r.query(&Cmd::new(SCUTIL, &["--nc", "list"]))?;
+        Ok(parse_nc_vpn_active(&out.stdout))
     }
 
     fn route_iface(&self, r: &Runner, dst: &str) -> Result<Option<String>> {
@@ -689,8 +751,14 @@ impl Platform for MacOs {
                     if !existing.stdout.contains("No such key") && !r.dry_run {
                         eprintln!("  경고: {key} 가 이미 있어 PrimaryRank 를 건드리지 않습니다 (VPN 중첩이 안 될 수 있음)");
                     } else {
+                        // Journal first: maintain() may add the key later.
                         j.push("sc-rank-remove", &[&id])?;
-                        r.mutate_ok(&Cmd::new(SCUTIL, &[] as &[&str]).with_stdin(sc_rank_never_script(&id)))?;
+                        let vpn = self.vpn_active(r)?;
+                        if want_rank_never(ctx.primary_always, vpn) {
+                            r.mutate_ok(&Cmd::new(SCUTIL, &[] as &[&str]).with_stdin(sc_rank_never_script(&id)))?;
+                        } else {
+                            println!("  VPN 이 꺼져 있어 PrimaryRank 는 아직 걸지 않습니다 (VPN 연결 중에만 겁니다; 항상 걸려면 --primary-always)");
+                        }
                     }
                 }
                 None => eprintln!("  경고: {iface} 의 네트워크 서비스 ID 를 찾지 못해 PrimaryRank 를 설정하지 않았습니다"),
@@ -707,21 +775,72 @@ impl Platform for MacOs {
         // service disappears while the tunnel runs (who removes it is not
         // known yet). Without it the hotspot service becomes the VPN's
         // underlying interface again, the VPN rebinds its outer socket to it,
-        // and the VPN stops working. Put it back whenever it is gone.
-        let Some(id) = self.service_id_for(r, &ctx.net.iface)? else {
-            return Ok(());
+        // and the VPN stops working. Put it back whenever it is gone, but only
+        // while a VPN is connecting/connected: with no VPN the key must be
+        // absent so the tunnel service stays a normal primary candidate (with
+        // the key set and no VPN, apps saw no usable network at all).
+        let cached = MAINT.lock().map(|m| m.service_id.clone()).unwrap_or(None);
+        let id = match cached {
+            Some(id) => id,
+            None => {
+                let Some(id) = self.service_id_for(r, &ctx.net.iface)? else {
+                    return Ok(());
+                };
+                if let Ok(mut m) = MAINT.lock() {
+                    m.service_id = Some(id.clone());
+                }
+                id
+            }
         };
         let key = format!("State:/Network/Service/{id}");
         let cur = r.query(&Cmd::new(SCUTIL, &[] as &[&str]).with_stdin(format!("show {key}\nquit\n")))?;
-        if cur.stdout.contains("PrimaryRank : Never") {
-            return Ok(());
-        }
-        if !cur.stdout.contains("No such key") {
+        let state = parse_rank_key(&cur.stdout);
+        if state == RankKey::Foreign {
             // Someone else owns this key now; do not overwrite it.
             return Ok(());
         }
-        log::info!("핫스팟 서비스의 PrimaryRank=Never 가 사라져 다시 설정합니다");
-        r.mutate_ok(&Cmd::new(SCUTIL, &[] as &[&str]).with_stdin(sc_rank_never_script(&id)))?;
+        let vpn = self.vpn_active(r)?;
+        let want = want_rank_never(ctx.primary_always, vpn);
+        let now = std::time::Instant::now();
+        let (prev_vpn, since_ok) = {
+            let mut m = MAINT.lock().map_err(|_| anyhow::anyhow!("maintain 상태 잠금 실패"))?;
+            let prev = m.vpn_active.replace(vpn);
+            let since = m.rank_ok_at.map(|t| now.duration_since(t));
+            if state == RankKey::Never {
+                m.rank_ok_at = Some(now);
+            }
+            (prev, since)
+        };
+        if prev_vpn != Some(vpn) {
+            log::info!("VPN 상태: {}", if vpn { "연결 중/연결됨" } else { "꺼짐" });
+        }
+        match (state, want) {
+            (RankKey::Never, true) | (RankKey::Absent, false) => {}
+            (RankKey::Never, false) => {
+                log::info!("VPN 이 꺼져 PrimaryRank=Never 를 해제합니다 (터널 서비스가 기본 서비스가 됩니다)");
+                r.mutate_ok(&Cmd::new(SCUTIL, &[] as &[&str]).with_stdin(format!("remove {key}\nquit\n")))?;
+                if let Ok(mut m) = MAINT.lock() {
+                    m.rank_ok_at = None;
+                }
+            }
+            (RankKey::Absent, true) => {
+                let n = {
+                    let mut m = MAINT.lock().map_err(|_| anyhow::anyhow!("maintain 상태 잠금 실패"))?;
+                    m.removed_count += 1;
+                    m.rank_ok_at = Some(now);
+                    m.removed_count
+                };
+                match since_ok {
+                    Some(d) => log::info!(
+                        "핫스팟 서비스의 PrimaryRank=Never 가 사라져 다시 설정합니다 (마지막 확인 {} ms 전, 누적 {n}회)",
+                        d.as_millis()
+                    ),
+                    None => log::info!("핫스팟 서비스에 PrimaryRank=Never 를 설정합니다 (누적 {n}회)"),
+                }
+                r.mutate_ok(&Cmd::new(SCUTIL, &[] as &[&str]).with_stdin(sc_rank_never_script(&id)))?;
+            }
+            (RankKey::Foreign, _) => {}
+        }
         // Our own service entry may have been dropped the same way.
         let ours = r.query(&Cmd::new(SCUTIL, &[] as &[&str]).with_stdin(format!("show {SC_SERVICE}/IPv4\nquit\n")))?;
         if ours.stdout.contains("No such key") {
@@ -1009,6 +1128,24 @@ mod tests {
         assert!(!rules.contains("route-to"));
         // every rule is scoped to the hotspot interface and outbound only
         assert!(lines.iter().all(|l| l.contains(" out quick on en0 ")));
+    }
+
+    #[test]
+    fn nc_list_vpn_detection() {
+        assert!(!parse_nc_vpn_active("Available network connection services in the current set (1)\n* (Disconnected)   ABC VPN (x) \"a\"  [VPN:y]\n"));
+        assert!(parse_nc_vpn_active("Available network connection services in the current set (1)\n* (Connected)      ABC VPN (x) \"a\"  [VPN:y]\n"));
+        assert!(parse_nc_vpn_active("* (Connecting)     ABC VPN (x) \"a\"\n"));
+        assert!(!parse_nc_vpn_active(""));
+    }
+
+    #[test]
+    fn rank_key_and_policy() {
+        assert_eq!(parse_rank_key("<dictionary> {\n  PrimaryRank : Never\n}\n"), RankKey::Never);
+        assert_eq!(parse_rank_key("  No such key\n"), RankKey::Absent);
+        assert_eq!(parse_rank_key("<dictionary> {\n  Foo : bar\n}\n"), RankKey::Foreign);
+        assert!(!want_rank_never(false, false));
+        assert!(want_rank_never(false, true));
+        assert!(want_rank_never(true, false));
     }
 
     #[test]

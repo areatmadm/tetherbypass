@@ -81,11 +81,14 @@ enum Command {
         /// [실험, macOS] 터널을 시스템 기본 네트워크 서비스로 등록 (나중에 켜는 VPN 앱이 바깥 소켓을 터널에 묶도록)
         #[arg(long)]
         primary_service: bool,
+        /// [실험, macOS] --primary-service 의 PrimaryRank=Never 를 VPN 이 꺼져 있어도 항상 유지 (기본: VPN 연결 중일 때만)
+        #[arg(long, requires = "primary_service")]
+        primary_always: bool,
         /// TUN MTU
         #[arg(long, default_value_t = 1500)]
         mtu: u16,
         /// UDP 흐름(=UDP ASSOCIATE) 유휴 종료 시간(초)
-        #[arg(long, value_name = "SECS", default_value_t = 60)]
+        #[arg(long, value_name = "SECS", default_value_t = 300)]
         udp_timeout: u64,
         /// 아무것도 바꾸지 않고 실행할 시스템 명령만 출력 (권한 불필요)
         #[arg(long)]
@@ -205,6 +208,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             capture_scoped,
             takeover_default,
             primary_service,
+            primary_always,
             mtu,
             udp_timeout,
             dry_run,
@@ -231,6 +235,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 capture_scoped,
                 takeover_default,
                 primary_service,
+                primary_always,
                 mtu,
                 udp_timeout,
                 dry_run,
