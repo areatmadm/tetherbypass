@@ -10,7 +10,7 @@ PC 앱/VPN ─▶ 가상 NIC(utun) ─▶ tb ─SOCKS5─▶ 폰 앱 ─▶ 셀�
 | 폴더 | 내용 | 상태 |
 |---|---|---|
 | [`ios/`](ios/) | iPhone 앱: SOCKS5 프록시 (TCP+UDP), 무음 오디오로 백그라운드 유지 | 시뮬레이터·실기기 빌드 및 핫스팟에서 동작 확인. 검증 보고는 중간에 끊김 |
-| [`android/`](android/) | Galaxy 앱: SOCKS5 프록시, 포그라운드 서비스, 셀룰러 바인딩 | 실기기(SM-S921N)에서 셀룰러 바인딩·Doze 확인. macOS에서 Wi-Fi 핫스팟 종단 테스트 통과 |
+| [`android/`](android/) | Galaxy 앱: SOCKS5 프록시, 포그라운드 서비스, 셀룰러 바인딩 | Galaxy 실기기에서 셀룰러 바인딩·Doze 확인. macOS에서 Wi-Fi 핫스팟 종단 테스트 통과 |
 | [`desktop/`](desktop/) | `tb`: Rust CLI, 가상 NIC + 경로·킬스위치·DNS 설정 | macOS에서 iPhone·Galaxy Wi-Fi 핫스팟 종단 테스트 통과 (VPN 없이 / WireGuard 중첩). Windows 빌드 미검증 |
 
 ## 다른 휴대폰 연결하기

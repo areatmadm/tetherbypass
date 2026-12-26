@@ -86,4 +86,4 @@ curl --socks5-hostname <폰 주소>:1080 https://api.ipify.org   # 셀룰러 쪽
 python3 tools/probe_loop.py --proxy <폰 주소>:1080 --interval 10 --duration 600
 ```
 
-배터리 최적화 예외를 허용하면 삼성 설정의 앱 정보 > 배터리가 **제한 없음**으로 바뀝니다(SM-S921N에서 확인).
+배터리 최적화 예외를 허용하면 삼성 설정의 앱 정보 > 배터리가 **제한 없음**으로 바뀝니다(Galaxy 실기기에서 확인).
